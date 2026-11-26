@@ -1,3 +1,4 @@
+
 networks:
   emtedad_network:
     driver: bridge
@@ -75,6 +76,7 @@ services:
     volumes:
     - ./backend/static/uploads:/app/static/uploads
     - ./backend/private_uploads:/app/private_uploads
+    - ./backend/fonts:/app/fonts
     env_file:
     - ./backend/.env
     environment:

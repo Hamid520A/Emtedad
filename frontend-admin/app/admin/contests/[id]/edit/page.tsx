@@ -220,10 +220,10 @@ export default function EditContestPage() {
 
   const renderMockCertificateText = () => {
     return certData.certificate_text_template
-      .replace("{{name}}", "نریمان دانایی")
-      .replace("{{national_id}}", "۳۸۷۱۲۳۴۵۶۷")
-      .replace("{{birth_date}}", "۱۳۸۰/۰۳/۱۹")
-      .replace(/{{rank}}/g, "")
+      .replace(/{{name}}/g, "نریمان دانایی")
+      .replace(/{{national_id}}/g, "۳۸۷۱۲۳۴۵۶۷")
+      .replace(/{{birth_date}}/g, "۱۳۸۰/۰۳/۱۹")
+      .replace(/{{rank}}/g, "عالی")
       .replace(/[ \t]{2,}/g, " ");
   };
 
@@ -325,9 +325,13 @@ export default function EditContestPage() {
               <label className="block text-[10px] font-black text-[#c5a059] uppercase tracking-widest mb-2">گواهی پایان دوره</label>
               <div className="relative">
                 <Award className="absolute right-4 top-4 text-gray-400 dark:text-slate-400" size={18} />
-                <select className="w-full p-4 pr-12 bg-[#faf9f6] dark:bg-[#182234] border-none rounded-2xl text-[#1a2e44] dark:text-slate-100 font-bold text-sm cursor-pointer" value={formData.certificate_type === 'none' ? 'none' : 'has_certificate'} onChange={(e) => setFormData({...formData, certificate_type: e.target.value})}>
+                <select 
+                  className="w-full p-4 pr-12 bg-[#faf9f6] dark:bg-[#182234] border-none rounded-2xl text-[#1a2e44] dark:text-slate-100 font-bold text-sm cursor-pointer" 
+                  value={formData.certificate_type === 'none' ? 'none' : 'general'} 
+                  onChange={(e) => setFormData({...formData, certificate_type: e.target.value})}
+                >
                   <option value="none">بدون گواهی</option>
-                  <option value="has_certificate">دارای گواهی</option>
+                  <option value="general">دارای گواهی</option>
                 </select>
               </div>
 

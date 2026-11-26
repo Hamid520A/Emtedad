@@ -26,7 +26,7 @@ export default function ProfilePage() {
   const [certPurchaseLoadingId, setCertPurchaseLoadingId] = useState<number | string | null>(null);
   const [walletBalance, setWalletBalance] = useState(0);
 
-  const CERTIFICATE_PRICE_IRT = 40000;
+  const certificatePriceIrt = profile?.certificate_price_irt ?? 40000;
   
   // استیت‌های مدیریت پاسخنامه کاربر
   const [answerSheet, setAnswerSheet] = useState<any>(null);
@@ -111,7 +111,9 @@ export default function ProfilePage() {
         ? parseFloat(item.score.replace('%', '')) 
         : item.score;
         
-      return numericScore >= 70 && item.status !== 'active';
+      return numericScore >= 70
+        && (item.status === 'finished' || item.status === 'ended')
+        && item.has_certificate === true;
     });
     
     setWalletBalance(profile.wallet_balance ?? walletBalance);
@@ -130,7 +132,7 @@ export default function ProfilePage() {
     );
     setProfile((prev: any) => {
       if (!prev) return prev;
-      const nextBalance = typeof newBalance === 'number' ? newBalance : Math.max(0, (prev.wallet_balance ?? 0) - CERTIFICATE_PRICE_IRT);
+      const nextBalance = typeof newBalance === 'number' ? newBalance : Math.max(0, (prev.wallet_balance ?? 0) - certificatePriceIrt);
       return {
         ...prev,
         wallet_balance: nextBalance,
@@ -142,7 +144,7 @@ export default function ProfilePage() {
     if (typeof newBalance === 'number') {
       setWalletBalance(newBalance);
     } else {
-      setWalletBalance((prev) => Math.max(0, prev - CERTIFICATE_PRICE_IRT));
+      setWalletBalance((prev) => Math.max(0, prev - certificatePriceIrt));
     }
   };
 
@@ -244,7 +246,7 @@ export default function ProfilePage() {
 
   const handlePayAndDownload = async (contestId: number | string) => {
     if (certPurchaseLoadingId !== null || certLinkLoadingId !== null) return;
-    if (walletBalance < CERTIFICATE_PRICE_IRT) {
+    if (walletBalance < certificatePriceIrt) {
       toast.error("موجودی کیف پول کافی نیست، لطفاً شارژ کنید.");
       return;
     }
@@ -490,7 +492,7 @@ export default function ProfilePage() {
                   const s = typeof cert.score === 'string' ? parseFloat(cert.score.replace('%', '')) : cert.score;
                   const rankLabel = s >= 85 ? 'رتبه عالی' : s >= 70 ? 'رتبه خیلی خوب' : 'رتبه خوب';
                   const isPurchased = Boolean(cert.is_purchased);
-                  const canAfford = walletBalance >= CERTIFICATE_PRICE_IRT;
+                  const canAfford = walletBalance >= certificatePriceIrt;
                   const isPaying = certPurchaseLoadingId === contestId;
                   const isCopying = certLinkLoadingId === contestId;
                   const actionsBusy = certPurchaseLoadingId !== null || certLinkLoadingId !== null;
@@ -506,7 +508,7 @@ export default function ProfilePage() {
                           <span className="text-[9px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-100/70 dark:bg-emerald-900/40 px-2 py-0.5 rounded shrink-0">خریداری شده</span>
                         ) : (
                           <span className="text-[9px] font-black text-amber-700 dark:text-amber-300 bg-amber-100/70 dark:bg-amber-900/40 px-2 py-0.5 rounded shrink-0">
-                            قیمت: {toPersianDigits(CERTIFICATE_PRICE_IRT.toLocaleString('en-US'))} تومان
+                            قیمت: {toPersianDigits(certificatePriceIrt.toLocaleString('en-US'))} تومان
                           </span>
                         )}
                       </div>
@@ -531,7 +533,7 @@ export default function ProfilePage() {
                           {isPaying
                             ? <Loader2 size={14} className="animate-spin text-[#c5a059] dark:text-[#1a2e44]" />
                             : <Wallet size={14} className="text-[#c5a059] dark:text-[#1a2e44]" />}
-                          پرداخت و دانلود ({toPersianDigits(CERTIFICATE_PRICE_IRT.toLocaleString('en-US'))} تومان)
+                          پرداخت و دانلود ({toPersianDigits(certificatePriceIrt.toLocaleString('en-US'))} تومان)
                         </button>
                       ) : (
                         <button

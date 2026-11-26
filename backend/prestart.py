@@ -24,6 +24,19 @@ def upgrade_certificate_users() -> None:
         # حذف جدول قدیمی تراکنش‌های دستی
         conn.execute(text("DROP TABLE IF EXISTS transactions CASCADE"))
 
+
+def upgrade_wallet_balance() -> None:
+    """Widen users.wallet_balance so large Bale top-ups cannot overflow INTEGER."""
+    with database.engine.begin() as conn:
+        balance_type = conn.execute(text(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'wallet_balance'"
+        )).scalar()
+        if balance_type == "integer":
+            logger.info("Widening users.wallet_balance to BIGINT...")
+            conn.execute(text("ALTER TABLE users ALTER COLUMN wallet_balance TYPE BIGINT"))
+
+
 def main() -> None:
     logger.info("Ensuring database tables exist...")
     try:
@@ -35,6 +48,7 @@ def main() -> None:
             raise e
             
     upgrade_certificate_users()
+    upgrade_wallet_balance()
     database.engine.dispose()
     logger.info("Database tables ready.")
 

@@ -6,9 +6,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import api from '../../../lib/api';
 import {
-  ArrowRight, Wallet, RefreshCw, Clock, CheckCircle2, XCircle, Loader2, CreditCard, ExternalLink, AlertTriangle
+  ArrowRight, Wallet, RefreshCw, Clock, CheckCircle2, XCircle, Loader2, CreditCard, ExternalLink, AlertTriangle, Copy, Check
 } from 'lucide-react';
 import { openExternalLink } from '../../../lib/utils/url';
+
+const BALE_WEB_HINT =
+  'در صورت باز نشدن خودکار فاکتور در نسخه وب بله، شناسه فاکتور را کپی کرده و در ربات ارسال کنید';
 
 type TransactionStatus = 'pending' | 'paid' | 'failed' | 'expired' | 'mismatched';
 
@@ -18,6 +21,7 @@ interface MyTransaction {
   status: TransactionStatus;
   created_at: string | null;
   payload_id: string;
+  deep_link?: string | null;
 }
 
 interface MyTransactionsResponse {
@@ -103,6 +107,23 @@ export default function PaymentsPage() {
   // وضعیت‌های فرم پرداخت جدید
   const [chargeAmount, setChargeAmount] = useState<string>('');
   const [initLoading, setInitLoading] = useState(false);
+  const [lastInvoicePayload, setLastInvoicePayload] = useState<string | null>(null);
+  const [copiedPayloadId, setCopiedPayloadId] = useState<string | null>(null);
+
+  const copyPayloadId = async (payloadId: string) => {
+    const value = (payloadId || '').replace(/-/g, '');
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedPayloadId(value);
+      toast.success('شناسه فاکتور کپی شد');
+      setTimeout(() => {
+        setCopiedPayloadId((prev) => (prev === value ? null : prev));
+      }, 2000);
+    } catch {
+      toast.error('کپی شناسه فاکتور ناموفق بود');
+    }
+  };
 
   const fetchPage = useCallback(async (status: TransactionStatus | 'all', skip: number) => {
     const requestId = ++latestRequestRef.current;
@@ -162,19 +183,22 @@ export default function PaymentsPage() {
     setInitLoading(true);
     try {
       const res = await api.post('/bale/init', { amount: amountNum });
-      const { deep_link } = res.data;
-      
+      const { deep_link, payload_id } = res.data;
+      if (payload_id) {
+        setLastInvoicePayload(String(payload_id).replace(/-/g, ''));
+      }
+
       toast.success('فاکتور با موفقیت ایجاد شد! در حال انتقال به درگاه پرداخت...');
       setChargeAmount('');
-      
+
       // هدایت کاربر به دیپ‌لینک بات بله
       setTimeout(() => {
         openExternalLink(deep_link);
       }, 1000);
-      
+
       // رفرش لیست پس از چند ثانیه تا رکورد pending اضافه شود
       setTimeout(() => fetchPage(filter, 0), 2000);
-      
+
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'خطا در اتصال به درگاه پرداخت');
     } finally {
@@ -260,6 +284,31 @@ export default function PaymentsPage() {
               )}
             </button>
             <p className="text-[10px] text-center text-gray-500 font-bold">پرداخت از طریق درگاه امن پیام‌رسان بله انجام می‌شود.</p>
+
+            {lastInvoicePayload && (
+              <div className="rounded-2xl border border-amber-100 dark:border-amber-900/40 bg-amber-50/80 dark:bg-amber-950/30 p-4 space-y-3">
+                <p className="text-[11px] font-bold text-amber-800 dark:text-amber-300 leading-6">
+                  {BALE_WEB_HINT}
+                </p>
+                <div className="flex items-center gap-2">
+                  <code
+                    dir="ltr"
+                    className="flex-1 min-w-0 truncate rounded-xl bg-white dark:bg-[#0b0f19] px-3 py-2 text-[11px] font-mono font-bold text-[#1a2e44] dark:text-slate-100 border border-amber-100 dark:border-amber-900/40"
+                  >
+                    {lastInvoicePayload}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => copyPayloadId(lastInvoicePayload)}
+                    className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#1a2e44] dark:bg-[#c5a059] text-white dark:text-[#1a2e44] px-3 py-2 text-[10px] font-black active:scale-95 transition"
+                    aria-label="کپی شناسه فاکتور"
+                  >
+                    {copiedPayloadId === lastInvoicePayload ? <Check size={14} /> : <Copy size={14} />}
+                    کپی
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -328,7 +377,7 @@ export default function PaymentsPage() {
                           {formatAmount(tx.amount_irt)} <span className="text-[10px] font-bold text-gray-400 dark:text-slate-400">تومان</span>
                         </p>
                         <p className="text-[10px] font-bold text-gray-400 dark:text-slate-400 mt-1">
-                          شناسه فاکتور: <span className="text-xs font-mono" dir="ltr">{tx.payload_id.slice(0, 8)}...</span>
+                          شناسه فاکتور
                         </p>
                       </div>
                       <span className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-black ${meta.className}`}>
@@ -336,12 +385,37 @@ export default function PaymentsPage() {
                         {meta.label}
                       </span>
                     </div>
-                    
+
+                    {tx.status === 'pending' && (
+                      <div className="rounded-xl bg-[#faf9f6] dark:bg-[#0b0f19] border border-gray-100 dark:border-slate-800 p-3 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <code
+                            dir="ltr"
+                            className="flex-1 min-w-0 truncate text-[11px] font-mono font-bold text-[#1a2e44] dark:text-slate-100"
+                          >
+                            {tx.payload_id.replace(/-/g, '')}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => copyPayloadId(tx.payload_id)}
+                            className="shrink-0 inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[10px] font-black text-[#c5a059] hover:bg-[#c5a059]/10 transition"
+                            aria-label="کپی شناسه فاکتور"
+                          >
+                            {copiedPayloadId === tx.payload_id.replace(/-/g, '') ? <Check size={12} /> : <Copy size={12} />}
+                            کپی
+                          </button>
+                        </div>
+                        <p className="text-[10px] font-bold text-gray-500 dark:text-slate-400 leading-5">
+                          {BALE_WEB_HINT}
+                        </p>
+                      </div>
+                    )}
+
                     <div className="pt-3 border-t border-gray-50 dark:border-slate-800 text-[10px] font-bold text-gray-500 dark:text-slate-400 flex justify-between items-center">
                       <span>ثبت: {formatDate(tx.created_at)}</span>
-                      {tx.status === 'pending' && (
-                        <button 
-                          onClick={(e) => openExternalLink(`https://ble.ir/emtedade_emam_bot?start=${tx.payload_id.replace(/-/g, '')}`, e)}
+                      {tx.status === 'pending' && tx.deep_link && (
+                        <button
+                          onClick={(e) => openExternalLink(tx.deep_link!, e)}
                           className="flex items-center gap-1 text-[#c5a059] hover:underline"
                         >
                           تکمیل پرداخت <ExternalLink size={10} />

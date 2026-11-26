@@ -16,6 +16,12 @@ from fastapi.concurrency import run_in_threadpool
 from app.services.sms_service import sms_service
 from app.services.wallet_code import generate_unique_wallet_code
 from app.services import bale_direct
+from app.services.certificate_image_url import (
+    CERTIFICATE_IMAGE_MAX_BYTES,
+    CERTIFICATE_IMAGE_TIMEOUT,
+    UnsafeCertificateImageURL,
+    assert_safe_certificate_image_url,
+)
 from pydantic import BaseModel, Field, field_validator, ValidationError
 from datetime import datetime, timedelta, date, time, timezone
 from PIL import Image, ImageDraw, ImageFont, features as pil_features
@@ -116,14 +122,24 @@ async def _bale_background_worker():
 
                 updates = await run_in_threadpool(bale_direct.get_updates, offset, 5)
                 for upd in updates:
-                    if isinstance(upd, dict):
-                        uid = upd.get("update_id")
-                        if isinstance(uid, int):
-                            # ابتدا offset را در ردیس آپدیت می‌کنیم تا هیچ ورکر دیگری دوباره آن را نخواند
-                            next_offset = uid + 1
-                            await r_async.set("bale:poller:offset", str(next_offset))
-                            offset = next_offset
+                    if not isinstance(upd, dict):
+                        continue
+                    uid = upd.get("update_id")
+                    try:
+                        # Process first — only advance offset after success so a crash
+                        # does not permanently drop a paid successful_payment update.
                         await run_in_threadpool(bale_direct.process_update_dict, upd)
+                    except Exception as e:
+                        logger.error(
+                            f"Bale poller failed on update_id={uid}; "
+                            f"offset NOT advanced (will retry): {e}"
+                        )
+                        await asyncio.sleep(3)
+                        break
+                    if isinstance(uid, int):
+                        next_offset = uid + 1
+                        await r_async.set("bale:poller:offset", str(next_offset))
+                        offset = next_offset
 
                 if not updates:
                     await asyncio.sleep(1)
@@ -233,11 +249,29 @@ ACCOUNT_KEY = os.getenv("ACCOUNT_KEY", "latest_session:default")
 r_eitaa = redis.Redis(host=EITAA_REDIS_HOST, port=EITAA_REDIS_PORT, db=EITAA_REDIS_DB, decode_responses=True, socket_timeout=5)
 
 allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000")
-ALLOWED_ORIGINS = [origin.strip() for origin in allowed_origins_env.split(",")]
+ALLOWED_ORIGINS = [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
 
 if "*" in ALLOWED_ORIGINS:
     raise RuntimeError("FATAL SECURITY ERROR: CORS ALLOWED_ORIGINS cannot contain '*' when allow_credentials is True.")
+if not ALLOWED_ORIGINS:
+    raise RuntimeError("FATAL SECURITY ERROR: ALLOWED_ORIGINS must list at least one origin.")
+
+
+def _cors_headers_for_request(request: Optional[Request] = None) -> Dict[str, str]:
+    """Echo a matching Origin (with Vary) instead of always pinning ALLOWED_ORIGINS[0]."""
+    headers = {
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    }
+    origin = request.headers.get("origin") if request is not None else None
+    if origin and origin in ALLOWED_ORIGINS:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Vary"] = "Origin"
+    else:
+        headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGINS[0]
+    return headers
 
 app.add_middleware(
     CORSMiddleware,
@@ -451,7 +485,12 @@ def invalidate_leaderboard_cache(contest_id: int) -> None:
             f"Leaderboard cache invalidation failed for contest {contest_id}: {e}"
         )
 
-CERTIFICATE_TYPE_LABELS = {"excellent": "عالی", "very_good": "خیلی خوب", "good": "خوب"}
+CERTIFICATE_TYPE_LABELS = {
+    "general": "عمومی",
+    "excellent": "عالی", 
+    "very_good": "خیلی خوب", 
+    "good": "خوب"
+}
 CERTIFICATE_SIGNER_SLOTS = (
     ("signer_name", "signer_title", "signer_signature_url"),
     ("signer_2_name", "signer_2_title", "signer_2_signature_url"),
@@ -472,12 +511,22 @@ def _contest_certificate(contest) -> Optional[models.Certificate]:
 
 
 def _certificate_enabled(cert: Optional[models.Certificate]) -> bool:
-    return cert is not None and cert.is_active != 0
+    return (
+        cert is not None
+        and cert.deleted_at is None
+        and cert.is_active == 1
+    )
 
 
 def _certificate_signers(cert: models.Certificate) -> List[models.Signer]:
     links = sorted(
-        (cs for cs in cert.certificate_signers if cs.deleted_at is None and cs.signer is not None),
+        (
+            cs
+            for cs in cert.certificate_signers
+            if cs.deleted_at is None
+            and cs.signer is not None
+            and cs.signer.deleted_at is None
+        ),
         key=lambda cs: cs.id,
     )
     return [cs.signer for cs in links[:3]]
@@ -507,17 +556,39 @@ def _clean_template_str(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _validated_certificate_image_url(url: str, field_label: str) -> str:
+    """Validate admin-supplied image URL; raise 400 on SSRF-unsafe values."""
+    try:
+        return assert_safe_certificate_image_url(url)
+    except UnsafeCertificateImageURL as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"آدرس تصویر «{field_label}» نامعتبر یا ناامن است: {e}",
+        ) from e
+
+
 def _apply_certificate_template(db: Session, cert: models.Certificate, data: Dict[str, Any]) -> None:
-    """Blank text/background/logo values keep the stored ones; signers are replaced only when signer keys are sent."""
+    """Apply certificate template fields.
+
+    - Text: blank strings are ignored (never wipe the body by accident).
+    - Background/logo: key presence matters — `""` clears to None; omitted keys
+      (exclude_unset) leave the stored URL unchanged.
+    - Signers: replaced only when signer keys are present in `data`.
+    """
     text_template = _clean_template_str(data.get("certificate_text_template"))
     if text_template:
         cert.content = text_template
-    bg_url = _clean_template_str(data.get("certificate_bg_url"))
-    if bg_url:
-        cert.background_url = bg_url
-    logo_url = _clean_template_str(data.get("certificate_logo_url"))
-    if logo_url:
-        cert.logo_url = logo_url
+
+    if "certificate_bg_url" in data:
+        bg_url = _clean_template_str(data.get("certificate_bg_url"))
+        cert.background_url = (
+            _validated_certificate_image_url(bg_url, "پس‌زمینه") if bg_url else None
+        )
+    if "certificate_logo_url" in data:
+        logo_url = _clean_template_str(data.get("certificate_logo_url"))
+        cert.logo_url = (
+            _validated_certificate_image_url(logo_url, "لوگو") if logo_url else None
+        )
 
     if not CERTIFICATE_SIGNER_KEYS & data.keys():
         return
@@ -532,7 +603,8 @@ def _apply_certificate_template(db: Session, cert: models.Certificate, data: Dic
         if not name:
             continue
         title = _clean_template_str(data.get(title_key))
-        sign_url = _clean_template_str(data.get(url_key)) or None
+        raw_sign = _clean_template_str(data.get(url_key))
+        sign_url = _validated_certificate_image_url(raw_sign, "امضا") if raw_sign else None
         # Signer rows are shared across certificates, so a changed signature gets a new row instead of an update.
         signer = (
             db.query(models.Signer)
@@ -560,19 +632,32 @@ if not pil_features.check("raqm"):
 
 
 def _local_static_path(url_str: str) -> Optional[Path]:
-    """Map a URL to a file under our own static dir (e.g. {BACKEND_URL}/static/uploads/x.png), or None."""
-    path = urlparse(url_str).path
+    """Map a URL to a file under our own static dir (e.g. {BACKEND_URL}/static/uploads/x.png), or None.
+
+    Absolute http(s) URLs are only mapped when their host matches BACKEND_URL — never for
+    arbitrary hosts (prevents foreign /static/... paths from reading local disk).
+    """
+    parsed = urlparse(url_str)
+    if parsed.scheme in ("http", "https"):
+        host = (parsed.hostname or "").lower()
+        backend_host = (urlparse(BACKEND_URL).hostname or "").lower()
+        if not host or host != backend_host:
+            return None
+    elif parsed.scheme and parsed.scheme not in ("", "file"):
+        return None
+    path = parsed.path or url_str
     marker = "/static/"
     idx = path.find(marker)
     if idx == -1:
         return None
-    candidate = (STATIC_ROOT / unquote(path[idx + len(marker):])).resolve()
+    candidate = (STATIC_ROOT / unquote(path[idx + len(marker) :])).resolve()
     if not candidate.is_relative_to(STATIC_ROOT) or not candidate.is_file():
         return None
     return candidate
 
 
 def safe_load_image(url_str):
+    """Load a certificate image from local static disk or an SSRF-safe allowlisted HTTP(S) URL."""
     if not url_str:
         return None
     try:
@@ -581,29 +666,82 @@ def safe_load_image(url_str):
             with Image.open(local_path) as local_img:
                 return local_img.convert("RGBA")
 
-        if url_str.startswith("/"):
-            url_str = f"{BACKEND_URL}{url_str}"
-        response = requests.get(url_str, timeout=5)
+        # Relative /static paths that are missing on disk: do not fall through to HTTP SSRF.
+        raw = url_str.strip()
+        if raw.startswith("/") and not raw.startswith("//") and (
+            "/static/" in raw or raw.startswith("/static")
+        ):
+            logger.warning(f"Certificate static image missing on disk: {url_str}")
+            return None
+
+        safe_url = assert_safe_certificate_image_url(url_str)
+        # After validation, absolute http(s) only — relative /static already handled above.
+        if safe_url.startswith("/") and not safe_url.startswith("//"):
+            logger.warning(f"Certificate image URL resolved to local path without file: {safe_url}")
+            return None
+
+        response = requests.get(
+            safe_url,
+            timeout=CERTIFICATE_IMAGE_TIMEOUT,
+            allow_redirects=False,
+            stream=True,
+        )
+        if 300 <= response.status_code < 400:
+            logger.warning(f"Certificate image redirect blocked ({safe_url}): {response.status_code}")
+            response.close()
+            return None
         response.raise_for_status()
-        return Image.open(io.BytesIO(response.content)).convert("RGBA")
+
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(64 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > CERTIFICATE_IMAGE_MAX_BYTES:
+                response.close()
+                logger.warning(f"Certificate image exceeds size limit ({safe_url})")
+                return None
+            chunks.append(chunk)
+        response.close()
+        return Image.open(io.BytesIO(b"".join(chunks))).convert("RGBA")
+    except UnsafeCertificateImageURL as e:
+        logger.warning(f"Certificate image URL rejected ({url_str}): {e}")
+        return None
     except Exception as e:
         logger.warning(f"Certificate image load failed ({url_str}): {e}")
         return None
 
 
+# Face key → filename under backend/fonts/. "Nastaliq" must resolve to IranNastaliq.ttf
+# (NOT Vazirmatn-Nastaliq.ttf — that path caused tofu boxes / ▯ glyphs).
+CERTIFICATE_FONT_FILES = {
+    "Nastaliq": "IranNastaliq.ttf",
+    "Bold": "Vazirmatn-Bold.ttf",
+    "Medium": "Vazirmatn-Medium.ttf",
+    "Regular": "Vazirmatn-Medium.ttf",
+}
+
+
 @lru_cache(maxsize=None)
-def _certificate_font_bytes(weight: str) -> Optional[bytes]:
+def _certificate_font_bytes(face: str) -> Optional[bytes]:
+    filename = CERTIFICATE_FONT_FILES.get(face)
+    if not filename:
+        logger.error(f"Unknown certificate font face: {face}")
+        return None
+    path = CERTIFICATE_FONTS_DIR / filename
     try:
-        return (CERTIFICATE_FONTS_DIR / f"Vazirmatn-{weight}.ttf").read_bytes()
+        return path.read_bytes()
     except OSError as e:
-        logger.error(f"Certificate font Vazirmatn-{weight} missing: {e}")
+        logger.error(f"Certificate font missing ({path}): {e}")
         return None
 
 
-def _certificate_font(weight: str, size: int):
+def _certificate_font(face: str, size: int):
     # A fresh FreeTypeFont per render: font objects are not safe to share across threadpool workers.
-    font_bytes = _certificate_font_bytes(weight)
+    font_bytes = _certificate_font_bytes(face)
     if font_bytes is None:
+        logger.error(f"Falling back to default font for face={face} — Persian glyphs will be missing")
         return ImageFont.load_default()
     return ImageFont.truetype(io.BytesIO(font_bytes), size)
 
@@ -624,45 +762,96 @@ def to_persian_digits(number_str):
     }
     return "".join(persian_labels.get(char, char) for char in str(number_str))
 
-def wrap_persian_text(text, max_chars=50):
-    words = text.split()
+def _rtl_bbox(draw, text: str, font, xy=(0, 0)):
+    """Pixel bbox of shaped RTL Persian text (requires Pillow raqm).
+
+    Uses anchor=lt so xy is the top-left of the ink box (no phantom top gap).
+    """
+    try:
+        return draw.textbbox(
+            xy, text, font=font, direction="rtl", language="fa", anchor="lt"
+        )
+    except Exception:
+        try:
+            return draw.textbbox(xy, text, font=font, anchor="lt")
+        except Exception:
+            return draw.textbbox(xy, text, font=font)
+
+
+def _text_advance(draw, text: str, font) -> int:
+    """Horizontal advance of RTL Persian text, in pixels."""
+    if not text:
+        return 0
+    try:
+        return int(draw.textlength(text, font=font, direction="rtl", language="fa"))
+    except Exception:
+        bbox = _rtl_bbox(draw, text, font)
+        return int(bbox[2] - bbox[0])
+
+
+def _line_height(draw, font, padding: int = 10) -> int:
+    """Line box for Nastaliq calligraphy (ink height + padding), anchor=lt aware."""
+    bbox = _rtl_bbox(draw, "آیگلپ قیص", font)
+    return max(int(getattr(font, "size", 24) + padding), (bbox[3] - bbox[1]) + padding)
+
+
+def _wrap_line_to_width(draw, line: str, font, max_width: int):
+    """Word-wrap ONE logical line so each rendered line fits within max_width px.
+
+    Callers must split on newlines FIRST; this only wraps a single logical line.
+    Empty input yields a single empty string so paragraph gaps stay intact.
+    """
+    words = line.split()
+    if not words:
+        return [""]
     lines = []
-    current_line = []
-    current_length = 0
-    for word in words:
-        if current_length + len(word) <= max_chars:
-            current_line.append(word)
-            current_length += len(word) + 1
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if _text_advance(draw, candidate, font) <= max_width:
+            current = candidate
         else:
-            lines.append(" ".join(current_line))
-            current_line = [word]
-            current_length = len(word)
-    if current_line:
-        lines.append(" ".join(current_line))
+            lines.append(current)
+            current = word
+    lines.append(current)
     return lines
 
+
 def draw_centered_rtl_text(draw, center_x, y, text, font, fill):
+    """Draw RTL text centered on center_x; y is the top of the ink box (anchor=lt)."""
+    if not text:
+        return 0
     try:
-        # استفاده از قابلیت داخلی Pillow برای RTL. اگر Pillow با Raqm کامپایل شده باشد این کار می‌کند
-        bbox = draw.textbbox((0, 0), text, font=font, direction="rtl", language="fa")
+        bbox = draw.textbbox(
+            (0, 0), text, font=font, direction="rtl", language="fa", anchor="lt"
+        )
         text_width = bbox[2] - bbox[0]
+        actual_x = center_x - (text_width // 2)
+        draw.text(
+            (actual_x, y),
+            text,
+            font=font,
+            fill=fill,
+            direction="rtl",
+            language="fa",
+            anchor="lt",
+        )
+        return text_width
     except Exception as e:
-        logger.warning(f"Error calculating text width: {e}")
-        text_width = len(text) * 13
-        
-    actual_x = center_x - (text_width // 2)
-    try:
-        draw.text((actual_x, y), text, font=font, fill=fill, direction="rtl", language="fa")
-    except Exception as e:
-        logger.error(f"Draw text fallback: {e}")
-        draw.text((actual_x, y), text, font=font, fill=fill)
+        logger.warning(f"RTL draw failed, fallback without direction: {e}")
+        bbox = draw.textbbox((0, 0), text, font=font, anchor="lt")
+        text_width = bbox[2] - bbox[0]
+        actual_x = center_x - (text_width // 2)
+        draw.text((actual_x, y), text, font=font, fill=fill, anchor="lt")
+        return text_width
+
 
 def safe_draw_text(draw, position, text, font, fill, direction="rtl"):
     try:
         draw.text(position, text, font=font, fill=fill, direction=direction, language="fa")
-    except Exception as e:
+    except Exception:
         try:
-             draw.text(position, text, font=font, fill=fill)
+            draw.text(position, text, font=font, fill=fill)
         except Exception as e2:
             logger.error(f"Silent failure intercepted: {e2}")
 
@@ -692,9 +881,19 @@ DEFAULT_CERTIFICATE_TEMPLATE = "بدین‌وسیله گواهی می‌شود {
 def _jalali_date_from_utc(value: datetime) -> jdatetime.date:
     return jdatetime.date.fromgregorian(date=value.replace(tzinfo=timezone.utc).astimezone(IRAN_TZ).date())
 
+def determine_rank(score: int) -> str:
+    """محاسبه رتبه بر اساس نمره"""
+    if score is None:
+        return "خوب"
+    if score >= 85:
+        return "عالی"
+    elif score >= 70:
+        return "خیلی خوب"
+    else:
+        return "خوب"
 
 def _build_certificate_render_data(
-    user: models.User, cert: models.Certificate, issuance: models.CertificateUser
+    user: models.User, cert: models.Certificate, issuance: models.CertificateUser, score: int = 0
 ) -> CertificateRenderData:
     user_full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "شرکت‌کننده امتداد"
 
@@ -703,16 +902,18 @@ def _build_certificate_render_data(
             raw_date = jdatetime.date.fromgregorian(date=user.birth_date).strftime("%Y/%m/%d")
         except Exception:
             raw_date = str(user.birth_date)
-        # استفاده از کاراکتر \u200e برای تثبیت جهت اعداد در متن فارسی
         birth_date_str = f"\u200e{to_persian_digits(raw_date)}\u200e"
     else:
         birth_date_str = "---"
 
+    national_id_str = to_persian_digits(user.national_id or "---")
+    user_rank = determine_rank(score)
+
     full_text = (cert.content or DEFAULT_CERTIFICATE_TEMPLATE)\
         .replace("{{name}}", user_full_name)\
-        .replace("{{national_id}}", to_persian_digits(user.national_id or "---"))\
+        .replace("{{national_id}}", national_id_str)\
         .replace("{{birth_date}}", birth_date_str)\
-        .replace("{{rank}}", "")
+        .replace("{{rank}}", user_rank)
     full_text = re.sub(r"[ \t]{2,}", " ", full_text).strip()
 
     return CertificateRenderData(
@@ -727,91 +928,328 @@ def _build_certificate_render_data(
         ),
     )
 
+def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
+    """Blank prestigious Iranian-style certificate plate (no baked-in text, no content panel)."""
+    GOLD = (232, 200, 114, 255)
+    GOLD_DIM = (184, 155, 90, 255)
+    NAVY_TOP = (18, 36, 58)
+    NAVY_BOT = (10, 22, 38)
+
+    img = Image.new("RGBA", (width, height), (*NAVY_BOT, 255))
+    draw = ImageDraw.Draw(img)
+
+    for y in range(height):
+        t = y / max(height - 1, 1)
+        r = int(NAVY_TOP[0] * (1 - t) + NAVY_BOT[0] * t)
+        g = int(NAVY_TOP[1] * (1 - t) + NAVY_BOT[1] * t)
+        b = int(NAVY_TOP[2] * (1 - t) + NAVY_BOT[2] * t)
+        draw.line([(0, y), (width, y)], fill=(r, g, b, 255))
+
+    vignette = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    vdraw = ImageDraw.Draw(vignette)
+    for i in range(90):
+        alpha = int(90 * (i / 90) ** 2)
+        vdraw.rectangle([(i, i), (width - 1 - i, height - 1 - i)], outline=(0, 0, 0, alpha))
+    img = Image.alpha_composite(img, vignette)
+    draw = ImageDraw.Draw(img)
+
+    # Outer frames.
+    draw.rectangle([(22, 22), (width - 22, height - 22)], outline=GOLD, width=4)
+    draw.rectangle([(34, 34), (width - 34, height - 34)], outline=GOLD_DIM, width=1)
+
+    # Corner flourishes — kept short so metadata can sit safely inward of them.
+    arm = 36
+
+    def corner(cx, cy, dx, dy):
+        draw.line([(cx, cy + dy * arm), (cx, cy), (cx + dx * arm, cy)], fill=GOLD, width=3)
+        draw.ellipse(
+            [(cx + dx * 7 - 4, cy + dy * 7 - 4), (cx + dx * 7 + 4, cy + dy * 7 + 4)],
+            outline=GOLD,
+            width=2,
+        )
+
+    corner(48, 48, 1, 1)
+    corner(width - 48, 48, -1, 1)
+    corner(48, height - 48, 1, -1)
+    corner(width - 48, height - 48, -1, -1)
+    return img
+
 
 def draw_certificate_canvas(data: CertificateRenderData):
-    img = safe_load_image(data.background_url)
-    if img:
-        img = img.resize((1200, 800), Image.Resampling.LANCZOS)
-    else:
-        img = Image.new("RGBA", (1200, 800), color=(26, 46, 68))
-        
-    draw = ImageDraw.Draw(img)
-    
-    font_sub = _certificate_font("Medium", 20)
+    """Render a prestigious Iranian certificate PNG.
 
+    Typography: IranNastaliq for بسمه تعالی + body; Vazirmatn for metadata/signers.
+    Renders at 2× then downscales for crisp Nastaliq strokes.
+    """
+    SCALE = 2
+    OUT_W, OUT_H = 1200, 800
+    CANVAS_W, CANVAS_H = OUT_W * SCALE, OUT_H * SCALE
+
+    def S(v: float) -> int:
+        return int(round(v * SCALE))
+
+    GOLD = "#E8C872"
+    CREAM = "#FFF8E7"
+    MUTED_GOLD = "#C9A96A"
+
+    # Wide reading column — fewer wraps, larger readable Nastaliq.
+    BODY_LEFT, BODY_RIGHT = S(78), S(1122)
+    BODY_MAX_WIDTH = BODY_RIGHT - BODY_LEFT
+    # Leave a slim band above the signature for panel bottom padding.
+    SIGNER_ZONE_TOP = S(568)
+    SIGNER_ZONE_BOTTOM = S(780)
+    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(12)
+    META_INSET = S(165)  # well clear of corner ornaments (~48+36)
+
+    custom = safe_load_image(data.background_url) if data.background_url else None
+    if custom is not None:
+        img = custom.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS).convert("RGBA")
+    else:
+        img = _create_certificate_plate(CANVAS_W, CANVAS_H)
+
+    draw = ImageDraw.Draw(img)
+
+    font_meta = _certificate_font("Medium", S(16))
+    font_bismillah = _certificate_font("Nastaliq", S(82))
+    font_sign_name = _certificate_font("Bold", S(22))
+    font_sign_title = _certificate_font("Medium", S(15))
+
+    # 1) Date + serial stacked top-LEFT, deep inside the corner flourish.
     persian_serial = to_persian_digits(str(data.serial_number))
     persian_date = to_persian_digits(data.issued_on.strftime("%Y/%m/%d"))
-
-    txt_serial = f"شماره: {persian_serial}"
     txt_date = f"تاریخ: {persian_date}"
+    txt_serial = f"شماره سریال: {persian_serial}"
+    safe_draw_text(draw, (META_INSET, S(54)), txt_date, font_meta, GOLD, direction="rtl")
+    safe_draw_text(draw, (META_INSET, S(80)), txt_serial, font_meta, GOLD, direction="rtl")
 
-    try:
-        w_s = draw.textbbox((0, 0), txt_serial, font=font_sub, direction="rtl")[2] - draw.textbbox((0, 0), txt_serial, font=font_sub, direction="rtl")[0]
-        w_d = draw.textbbox((0, 0), txt_date, font=font_sub, direction="rtl")[2] - draw.textbbox((0, 0), txt_date, font=font_sub, direction="rtl")[0]
-    except Exception as e:
-        logger.warning(f"Error calculating text width: {e}")
-        w_s, w_d = 160, 160
-
-    safe_draw_text(draw, (1120 - w_s, 70), txt_serial, font_sub, "#FFFFFF", direction="rtl")
-    safe_draw_text(draw, (1120 - w_d, 105), txt_date, font_sub, "#FFFFFF", direction="rtl")
-
-    # ۳. تنظیم سایز خودکار و رندر کاملاً متقارن متن اصلی لوح
-    target_font_size = 32
-    lines = []
-    while target_font_size > 18:
-        font_main = _certificate_font("Bold", target_font_size)
-            
-        max_chars = int(900 // (target_font_size * 0.55))
-        lines = wrap_persian_text(data.full_text, max_chars=max_chars)
-        if (len(lines) * (target_font_size + 16)) <= 200:
-            break
-        target_font_size -= 2
-
-    y_offset = 380 - ((len(lines) * (target_font_size + 16)) // 2)
-    for line in lines:
-        draw_centered_rtl_text(draw, 600, y_offset, line, font_main, "#FFFFFF")
-        y_offset += target_font_size + 16
-
-    # ۴. بارگذاری لوگوی اختصاصی گواهی نامه
+    # 2) Optional logo — top-right, inward of the corner ornament.
     if data.logo_url:
         logo_img = safe_load_image(data.logo_url)
         if logo_img:
-            logo_img = logo_img.resize((150, 150))
-            img.paste(logo_img, (525, 40), logo_img)
+            logo_size = S(72)
+            logo_img = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(44)), logo_img)
 
-    # ۵. 🌟 فوق‌العاده هوشمند: لوپ زدن روی جدول واسط و استخراج داینامیک امضاها تا سقف ۳ مدیر
-    font_sign = _certificate_font("Bold", 24)
-    active_signers = data.signers
+    # 3) Split template lines; pull بسمه تعالی out as the header.
+    raw_lines = data.full_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    bismillah_text = None
+    first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
+    if first_idx is not None and raw_lines[first_idx].replace(" ", "").replace("\u200c", "") == "بسمهتعالی":
+        bismillah_text = raw_lines[first_idx].strip()
+        raw_lines = raw_lines[first_idx + 1 :]
+    # Drop leading blank lines so the quote starts immediately under the header.
+    while raw_lines and not raw_lines[0].strip():
+        raw_lines.pop(0)
 
-    num_signers = len(active_signers)
-    if num_signers == 1:
-        anchors = [600]
-    elif num_signers == 2:
-        anchors = [380, 820]
-    elif num_signers == 3:
-        anchors = [250, 600, 950]
+    # Header sits ABOVE the inner panel so no border line cuts through the calligraphy.
+    if bismillah_text:
+        # Higher placement — still clear of the outer double-frame.
+        bismillah_y = S(36)
+        draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, GOLD)
+        bb = _rtl_bbox(draw, bismillah_text, font_bismillah, xy=(0, bismillah_y))
+        # anchor=lt: bb[3] is the true ink bottom.
+        ink_bottom = bb[3]
+        panel_top = ink_bottom + S(2)
+    else:
+        panel_top = S(100)
+
+    # Quote starts at the absolute top inside edge of the glass panel.
+    body_top = panel_top
+
+    def _classify(line: str):
+        stripped = line.strip()
+        if not stripped:
+            return "space"
+        if stripped.startswith("گواهی ") and len(stripped) < 80:
+            return "title"
+        if "جناب آقای" in stripped or "سرکار خانم" in stripped:
+            return "name"
+        if stripped.startswith("«") or stripped.endswith("»"):
+            return "quote"
+        if stripped.startswith("سید مجتبی"):
+            return "attribution"
+        if stripped.startswith("بدین‌وسیله") or stripped.startswith("بدين‌وسيله"):
+            return "closing"
+        return "body"
+
+    def _layout_body(body_size: int, closing_extra: int):
+        # body_size / closing_extra are in *output* points; scale for the 2× canvas.
+        bs = S(body_size)
+        fonts = {
+            "body": _certificate_font("Nastaliq", bs),
+            # Keep the quote slightly smaller so the closing paragraph can dominate.
+            "quote": _certificate_font("Nastaliq", bs),
+            "title": _certificate_font("Nastaliq", bs + S(6)),
+            "name": _certificate_font("Nastaliq", bs + S(6)),
+            "attribution": _certificate_font("Nastaliq", max(S(18), bs - S(2))),
+            # Closing certification paragraph — maximized for presence/readability.
+            "closing": _certificate_font("Nastaliq", bs + S(closing_extra)),
+        }
+        fills = {
+            "body": CREAM,
+            "quote": CREAM,
+            "title": GOLD,
+            "name": GOLD,
+            "attribution": MUTED_GOLD,
+            "closing": CREAM,
+        }
+        heights = {
+            k: _line_height(
+                draw,
+                f,
+                padding=S(
+                    6 if k == "closing" else (1 if k in ("quote", "attribution") else (3 if k != "title" else 6))
+                ),
+            )
+            for k, f in fonts.items()
+        }
+        space_h = max(S(3), int(heights["body"] * 0.14))
+        layout, total_h = [], 0
+        for ln in raw_lines:
+            kind = _classify(ln)
+            if kind == "space":
+                total_h += space_h
+                layout.append(("space", None, None, None, space_h))
+                continue
+            font, fill, line_h = fonts[kind], fills[kind], heights[kind]
+            # Quotes/closing use nearly full width.
+            width = BODY_MAX_WIDTH - (S(2) if kind in ("quote", "closing") else S(12))
+            for piece in _wrap_line_to_width(draw, ln.strip(), font, width):
+                total_h += line_h
+                layout.append(("line", piece, font, fill, line_h))
+        return layout, total_h
+
+    available_h = BODY_BOTTOM_LIMIT - body_top
+    # Pass 1: largest base size that still fits with a strong closing boost.
+    size = 38
+    closing_extra = 20
+    layout, total_h = [], 10**9
+    while size >= 18:
+        layout, total_h = _layout_body(size, closing_extra)
+        if total_h <= available_h:
+            break
+        size -= 1
+    # Pass 2: with that base size, push the closing paragraph as large as possible.
+    if total_h <= available_h:
+        best_layout, best_h = layout, total_h
+        extra = closing_extra + 1
+        while extra <= 36:
+            cand, cand_h = _layout_body(size, extra)
+            if cand_h > available_h:
+                break
+            best_layout, best_h, closing_extra = cand, cand_h, extra
+            extra += 1
+        layout, total_h = best_layout, best_h
+    if total_h > available_h:
+        while layout and layout[-1][0] == "space" and total_h > available_h:
+            total_h -= layout[-1][4]
+            layout.pop()
+
+    # Measure final text bottom (ink) before painting the panel.
+    y_probe = body_top
+    text_bottom = body_top
+    drawn_layout = []
+    for kind, text, font, fill, step in layout:
+        if kind == "space":
+            y_probe += step
+            drawn_layout.append((kind, text, font, fill, step))
+            continue
+        if y_probe + step > BODY_BOTTOM_LIMIT + S(8):
+            break
+        if text and font is not None:
+            bb = _rtl_bbox(draw, text, font, xy=(0, y_probe))
+            text_bottom = max(text_bottom, bb[3])
+        drawn_layout.append((kind, text, font, fill, step))
+        y_probe += step
+    layout = drawn_layout
+
+    # Glass panel wraps all body ink and stretches down to the signer band
+    # so the closing paragraph stays fully framed with bottom padding.
+    panel_bottom = min(max(text_bottom + S(16), BODY_BOTTOM_LIMIT + S(6)), SIGNER_ZONE_TOP - S(2))
+    panel_layer = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+    ImageDraw.Draw(panel_layer).rounded_rectangle(
+        [(S(78), panel_top), (CANVAS_W - S(78), panel_bottom)],
+        radius=S(26),
+        fill=(255, 248, 231, 52),
+        outline=(232, 200, 114, 110),
+        width=max(1, S(1)),
+    )
+    img = Image.alpha_composite(img, panel_layer)
+    draw = ImageDraw.Draw(img)
+
+    # Paint body flush to the top of the glass panel.
+    y = body_top
+    for kind, text, font, fill, step in layout:
+        if kind == "space":
+            y += step
+            continue
+        if y + step > BODY_BOTTOM_LIMIT + S(8):
+            break
+        draw_centered_rtl_text(draw, CANVAS_W // 2, y, text, font, fill)
+        y += step
+
+    # 4) Signer band — larger signature art, still below the panel.
+    active_signers = list(data.signers)[:3]
+    if len(active_signers) == 1:
+        anchors = [CANVAS_W // 2]
+    elif len(active_signers) == 2:
+        anchors = [S(380), S(820)]
+    elif len(active_signers) == 3:
+        anchors = [S(250), S(600), S(950)]
     else:
         anchors = []
 
     for idx, signer in enumerate(active_signers):
-        center_anchor = anchors[idx]
-        
-        # درج تصویر امضای شیشه‌ای (PNG) از جدول جدید Signers
+        if idx >= len(anchors):
+            break
+        anchor = anchors[idx]
+        title_lines = [t.strip() for t in (signer.title or "").split("\n") if t.strip()]
+        name = (signer.name or "").strip()
+        name_h = _line_height(draw, font_sign_name, padding=S(6)) if name else 0
+        title_line_h = _line_height(draw, font_sign_title, padding=S(4))
+        title_h = len(title_lines) * title_line_h
+        zone_h = SIGNER_ZONE_BOTTOM - SIGNER_ZONE_TOP
+
+        # Signature is a sparse stroke art — render large so it reads clearly.
+        sig_h = S(140)
+        if signer.sign_url:
+            sig_h = max(S(110), min(S(155), zone_h - name_h - title_h - S(12)))
+
+        y_cursor = SIGNER_ZONE_TOP
         if signer.sign_url:
             sig_img = safe_load_image(signer.sign_url)
             if sig_img:
-                sig_img = sig_img.resize((140, 70), Image.Resampling.LANCZOS)
-                img.paste(sig_img, (center_anchor - 70, 530), sig_img)
+                aspect = (sig_img.width / sig_img.height) if sig_img.height else 1.0
+                new_w = min(S(340), max(S(160), int(sig_h * aspect)))
+                sig_h = max(S(100), int(new_w / aspect)) if aspect else sig_h
+                if y_cursor + sig_h + name_h + title_h > SIGNER_ZONE_BOTTOM:
+                    overflow = (y_cursor + sig_h + name_h + title_h) - SIGNER_ZONE_BOTTOM
+                    sig_h = max(S(90), sig_h - overflow)
+                    new_w = max(S(140), int(sig_h * aspect)) if aspect else new_w
+                sig_img = sig_img.resize((new_w, sig_h), Image.Resampling.LANCZOS)
+                # Boost sparse gold strokes: paste twice with a 1px offset for visual weight.
+                img.paste(sig_img, (anchor - new_w // 2, y_cursor), sig_img if sig_img.mode == "RGBA" else None)
+                img.paste(sig_img, (anchor - new_w // 2 + S(1), y_cursor + S(1)), sig_img if sig_img.mode == "RGBA" else None)
+                y_cursor += sig_h + S(6)
 
-        # چاپ مشخصات ادمین امضاکننده
-        draw_centered_rtl_text(draw, center_anchor, 620, signer.name, font_sign, "#F3E5AB")
-        if signer.title:
-            draw_centered_rtl_text(draw, center_anchor, 660, signer.title, font_sub, "#A7975B")
+        remaining = SIGNER_ZONE_BOTTOM - y_cursor
+        while title_lines and (name_h + len(title_lines) * title_line_h) > remaining:
+            title_lines.pop()
 
+        if name:
+            draw_centered_rtl_text(draw, anchor, y_cursor, name, font_sign_name, GOLD)
+            y_cursor += name_h
+        for title_line in title_lines:
+            draw_centered_rtl_text(draw, anchor, y_cursor, title_line, font_sign_title, MUTED_GOLD)
+            y_cursor += title_line_h
+
+    # Downscale 2× → output for sharp antialiased Nastaliq.
+    img = img.convert("RGB").resize((OUT_W, OUT_H), Image.Resampling.LANCZOS)
     img_byte_arr = io.BytesIO()
-    img.save(img_byte_arr, format='PNG')
+    img.save(img_byte_arr, format="PNG", optimize=True)
     img_byte_arr.seek(0)
     return img_byte_arr
+
 
 # =====================================================================
 # سیستم پیشرفته Rate Limiting و بلاک موقت IP بر پایه ردیس پروژه
@@ -877,12 +1315,24 @@ class RateLimiterASGIMiddleware:
         client_ip = self._client_ip(scope)
         sensitive = self._is_sensitive_auth_path(path)
 
+        origin = None
+        for header_name, header_value in scope.get("headers") or []:
+            if header_name == b"origin":
+                try:
+                    origin = header_value.decode("latin-1")
+                except Exception:
+                    origin = None
+                break
         cors_headers = {
-            "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "*",
             "Access-Control-Allow-Headers": "*",
         }
+        if origin and origin in ALLOWED_ORIGINS:
+            cors_headers["Access-Control-Allow-Origin"] = origin
+            cors_headers["Vary"] = "Origin"
+        else:
+            cors_headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGINS[0]
 
         try:
             if r_async is None:
@@ -1430,15 +1880,11 @@ def get_all_contests(status: Optional[str] = None, db: Session = Depends(databas
 @app.get("/contests/{contest_id}")
 def get_contest_detail(
     contest_id: int, 
+    request: Request,
     db: Session = Depends(database.get_db), 
     current_user: Optional[models.User] = Depends(get_current_user_optional)
 ):
-    cors_headers = {
-        "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
-        "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    }
+    cors_headers = _cors_headers_for_request(request)
     
     cache_key = f"cache:contest:{contest_id}:detail:v2"
     cached_payload = _cache_get_json(cache_key)
@@ -1486,6 +1932,7 @@ def get_contest_detail(
     cert = _contest_certificate(contest)
     if cert:
         if _certificate_enabled(cert):
+            certificate_type = "general"
             if "عالی" in cert.title: certificate_type = "excellent"
             elif "خیلی خوب" in cert.title: certificate_type = "very_good"
             elif "خوب" in cert.title: certificate_type = "good"
@@ -1701,6 +2148,19 @@ def create_new_contest(contest: schemas.ContestCreate, db: Session = Depends(dat
     invalidate_contest_list_cache()
     return db_contest
 
+
+QUESTION_EDITABLE_STATUSES = {"upcoming", "draft"}
+
+
+def _assert_contest_questions_editable(contest: models.Contest) -> None:
+    """Questions may be mutated only while the contest is still draft or upcoming."""
+    if getattr(contest, "status", None) not in QUESTION_EDITABLE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="این مسابقه شروع شده یا پایان یافته است؛ تنها سوالات مسابقاتی که در حالت «پیش‌نویس» یا «به زودی» هستند قابل ویرایش می‌باشند.",
+        )
+
+
 @app.post("/contests/{contest_id}/questions", response_model=schemas.Question)
 def add_question_to_contest(
     contest_id: int, 
@@ -1711,7 +2171,8 @@ def add_question_to_contest(
     contest = db.query(models.Contest).filter(models.Contest.id == contest_id).first()
     if not contest:
         raise HTTPException(status_code=404, detail="مسابقه یافت نشد")
-        
+    _assert_contest_questions_editable(contest)
+
     # ۱. استخراج عنوان و توضیحات سوال از دکشنری
     question_title = payload.get("title", payload.get("text", "")).strip()
     if not question_title:
@@ -1979,13 +2440,13 @@ def _get_user_contest_ranks(db: Session, user_id, contest_ids: List[int]) -> Dic
 
 
 @app.get("/contests/{contest_id}/leaderboard")
-def get_leaderboard(contest_id: int, db: Session = Depends(database.get_db), current_user: models.User = Depends(auth.get_current_user)):
-    cors_headers = {
-        "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
-        "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    }
+def get_leaderboard(
+    contest_id: int,
+    request: Request,
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    cors_headers = _cors_headers_for_request(request)
     
     # 🌟 سیستم کش پرسرعت ردیس برای لیدربورد (۶۰ ثانیه)
     cache_key = f"cache:leaderboard:{contest_id}"
@@ -2036,6 +2497,10 @@ def update_my_profile(
 
     db.commit()
     return {"message": "اطلاعات پروفایل با موفقیت به‌روزرسانی شد"}
+
+# Defined early so profile / wallet responses can expose the same price as purchase.
+CERTIFICATE_PRICE_IRT = 40000
+
 
 @app.get("/users/me/profile")
 def get_my_complete_profile(
@@ -2090,6 +2555,18 @@ def get_my_complete_profile(
         .all()
     }
 
+    # --- استخراج مسابقاتی که واقعاً گواهی فعال دارند ---
+    contest_ids = [s.contest_id for s in subs]
+    certified_contest_ids = set()
+    
+    if contest_ids:
+        active_certs = db.query(models.Certificate.contest_id).filter(
+            models.Certificate.contest_id.in_(contest_ids),
+            models.Certificate.is_active == 1,
+            models.Certificate.deleted_at.is_(None)
+        ).all()
+        certified_contest_ids = {row[0] for row in active_certs}
+
     for s in subs:
         history_records.append({
             "contest_id": s.contest.id,
@@ -2099,6 +2576,7 @@ def get_my_complete_profile(
             "status": s.contest.status,
             "rank": ranks.get(s.contest_id),
             "is_purchased": s.contest.id in purchased_contest_ids,
+            "has_certificate": s.contest.id in certified_contest_ids,
         })
 
     return {
@@ -2108,6 +2586,7 @@ def get_my_complete_profile(
         "phone_number": user_data.phone_number,
         "wallet_code": user_data.wallet_code,
         "wallet_balance": user_data.wallet_balance or 0,
+        "certificate_price_irt": CERTIFICATE_PRICE_IRT,
         "national_id": user_data.national_id,
         "is_iranian": getattr(user_data, 'is_iranian', True),
         "birth_date": jdatetime.date.fromgregorian(date=user_data.birth_date).strftime('%Y/%m/%d') if user_data.birth_date else "---",
@@ -2153,6 +2632,11 @@ def get_my_transactions(
                 "amount_irt": r.amount_irt,
                 "status": r.status,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
+                "deep_link": (
+                    bale_direct.generate_deep_link(r.payload_id)
+                    if r.status == models.BaleDirectPaymentStatus.pending.value
+                    else None
+                ),
             }
             for r in rows
         ],
@@ -2320,18 +2804,12 @@ def get_my_own_contest_answers(contest_id: int, db: Session = Depends(database.g
         raise HTTPException(status_code=500, detail=f"خطا در پردازش پاسخنامه: {str(e)}")
 
 @app.options("/users/me/contests/{contest_id}/certificate/download")
-def options_download_certificate():
+def options_download_certificate(request: Request):
     from fastapi.responses import Response
-    return Response(headers={
-        "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
-        "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    })
+    return Response(headers=_cors_headers_for_request(request))
 
 CERTIFICATE_DOWNLOAD_TOKEN_TYPE = "certificate_download"
 CERTIFICATE_LINK_TTL_MINUTES = 15
-CERTIFICATE_PRICE_IRT = 40000
 
 
 def _certificate_eligibility(db: Session, user: models.User, contest_id: int):
@@ -2346,6 +2824,12 @@ def _certificate_eligibility(db: Session, user: models.User, contest_id: int):
     contest = db.query(models.Contest).filter(models.Contest.id == contest_id).first()
     if not contest:
         return None, None, (404, "مسابقه مورد نظر یافت نشد.")
+
+    if contest.deleted_at is not None:
+        return None, None, (404, "مسابقه مورد نظر یافت نشد.")
+
+    if contest.status not in ("finished", "ended"):
+        return None, None, (400, "صدور گواهی فقط پس از پایان مسابقه امکان‌پذیر است.")
 
     if not _certificate_enabled(_contest_certificate(contest)):
         return None, None, (400, "این مسابقه فاقد امتیاز صدور گواهی نامه است.")
@@ -2432,8 +2916,32 @@ def _issue_certificate(db: Session, user_id, cert: models.Certificate, contest_i
         is_viewed=0,
     )
     db.add(issuance)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a race on unique (user, certificate) or serial — return the winner's row.
+        db.rollback()
+        issuance = existing()
+        if issuance is None:
+            raise
     return issuance
+
+
+def _get_active_issuance_for_contest(
+    db: Session, user_id, contest_id: int
+) -> Optional[models.CertificateUser]:
+    return (
+        db.query(models.CertificateUser)
+        .join(models.Certificate, models.Certificate.id == models.CertificateUser.certificate_id)
+        .filter(
+            models.CertificateUser.user_id == user_id,
+            models.Certificate.contest_id == contest_id,
+            models.CertificateUser.deleted_at.is_(None),
+            models.CertificateUser.is_active == 1,
+        )
+        .order_by(models.CertificateUser.id)
+        .first()
+    )
 
 
 def _issue_user_certificate(db: Session, user: models.User, contest_id: int):
@@ -2446,6 +2954,29 @@ def _issue_user_certificate(db: Session, user: models.User, contest_id: int):
     if issuance.deleted_at is not None or issuance.is_active == 0:
         return None, None, (403, "این گواهی باطل شده است.")
     return cert, issuance, None
+
+
+def _resolve_purchased_certificate(
+    db: Session, user: models.User, contest_id: int
+):
+    """For paid users with an existing active issuance, allow re-download even if
+    score later drops or the contest certificate is soft-disabled.
+
+    Returns (cert, issuance, None) or (None, None, (status, detail)).
+    """
+    purchase = _get_certificate_purchase(db, user.id, contest_id)
+    if purchase is None:
+        return None, None, (status.HTTP_402_PAYMENT_REQUIRED, "برای دانلود گواهی ابتدا باید هزینه آن را از کیف پول پرداخت کنید.")
+
+    issuance = _get_active_issuance_for_contest(db, user.id, contest_id)
+    if issuance is not None:
+        cert = db.query(models.Certificate).filter(models.Certificate.id == issuance.certificate_id).first()
+        if cert is None:
+            return None, None, (404, "قالب گواهی یافت نشد.")
+        return cert, issuance, None
+
+    # No issuance yet — require full eligibility, then allocate.
+    return _issue_user_certificate(db, user, contest_id)
 
 
 def _create_certificate_download_token(user: models.User, contest_id: int) -> str:
@@ -2581,10 +3112,11 @@ def create_my_certificate_link(
     db: Session = Depends(database.get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    _, _, error = _issue_user_certificate(db, current_user, contest_id)
+    # Paid + existing active issuance can re-link even if score/toggle later fail eligibility.
+    # Otherwise: eligibility → payment → issuance. Never allocate a serial before purchase.
+    _, _, error = _resolve_purchased_certificate(db, current_user, contest_id)
     if error:
         raise HTTPException(status_code=error[0], detail=error[1])
-    _require_certificate_purchase(db, current_user, contest_id)
     return _certificate_download_payload(current_user, contest_id)
 
 
@@ -2594,12 +3126,7 @@ def download_my_certificate(
     request: Request,
     db: Session = Depends(database.get_db)
 ):
-    cors_headers = {
-        "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
-        "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    }
+    cors_headers = _cors_headers_for_request(request)
 
     # Browsers opening a shared link authenticate with the scoped `dl` token; access tokens are only accepted in the header.
     download_token = request.query_params.get("dl")
@@ -2621,22 +3148,28 @@ def download_my_certificate(
     user_id = current_user.id
     render_error = JSONResponse(status_code=500, content={"detail": "خطا در ساخت تصویر گواهی. لطفاً بعداً دوباره تلاش کنید."}, headers=cors_headers)
     try:
-        if _get_certificate_purchase(db, current_user.id, contest_id) is None:
-            return JSONResponse(
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                content={"detail": "برای دانلود گواهی ابتدا باید هزینه آن را از کیف پول پرداخت کنید."},
-                headers=cors_headers,
-            )
-        cert, issuance, error = _issue_user_certificate(db, current_user, contest_id)
+        cert, issuance, error = _resolve_purchased_certificate(db, current_user, contest_id)
         if error:
             return JSONResponse(status_code=error[0], content={"detail": error[1]}, headers=cors_headers)
-        render_data = _build_certificate_render_data(current_user, cert, issuance)
+        
+        # --- بخش اصلاح شده برای واکشی نمره و ارسال به تابع رندر ---
+        user_sub = db.query(models.Subscription).filter(
+            models.Subscription.user_id == current_user.id, 
+            models.Subscription.contest_id == contest_id
+        ).first()
+        user_score = user_sub.score if (user_sub and user_sub.score is not None) else 0
+        
+        render_data = _build_certificate_render_data(current_user, cert, issuance, score=user_score)
+        # -----------------------------------------------------------
+        
     except Exception:
         logger.exception(f"Certificate issuance failed for contest {contest_id}, user {user_id}")
         return render_error
 
     # Return the pooled connection before the slow image work.
     db.close()
+    
+    # ... ادامه کد تابع بدون تغییر ...
 
     try:
         canvas = draw_certificate_canvas(render_data)
@@ -2933,7 +3466,12 @@ def delete_question(
     
     if not db_question:
         raise HTTPException(status_code=404, detail="سوال یافت نشد")
-    
+
+    contest = db.query(models.Contest).filter(models.Contest.id == db_question.contest_id).first()
+    if not contest:
+        raise HTTPException(status_code=404, detail="مسابقه متصل به این سوال یافت نشد")
+    _assert_contest_questions_editable(contest)
+
     # 🌟 شاه‌کلید: پر کردن فیلد زمان حذف به جای پاک کردن رکورد
     current_time = func.now()
     db_question.deleted_at = current_time
@@ -3343,11 +3881,7 @@ def update_contest_question(
     if not contest:
         raise HTTPException(status_code=404, detail="مسابقه متصل به این سوال یافت نشد")
 
-    if contest.status != "upcoming":
-        raise HTTPException(
-            status_code=400, 
-            detail="این مسابقه شروع شده یا پایان یافته است؛ تنها سوالات مسابقاتی که در حالت «به زودی» هستند قابل ویرایش می‌باشند."
-        )
+    _assert_contest_questions_editable(contest)
 
     # مپینگ فیلد متنی قدیمی به فیلد title جدید
     db_question.title = question_update.get("text", db_question.title)
@@ -3695,7 +4229,16 @@ def generate_user_certificate_image(
     cert, issuance, error = _issue_user_certificate(db, user, contest_id)
     if error:
         raise HTTPException(status_code=error[0], detail=error[1])
-    render_data = _build_certificate_render_data(user, cert, issuance)
+        
+    # --- بخش اصلاح شده برای واکشی نمره و ارسال به تابع رندر ---
+    user_sub = db.query(models.Subscription).filter(
+        models.Subscription.user_id == user.id, 
+        models.Subscription.contest_id == contest_id
+    ).first()
+    user_score = user_sub.score if (user_sub and user_sub.score is not None) else 0
+
+    render_data = _build_certificate_render_data(user, cert, issuance, score=user_score)
+    # -----------------------------------------------------------
 
     # Return the pooled connection before the slow image work.
     db.close()
@@ -4056,15 +4599,11 @@ def _analytics_question_stats(db: Session, contest_id: int, total_participants: 
 @app.get("/admin/contests/{contest_id}/analytics")
 def get_contest_analytics(
     contest_id: int,
+    request: Request,
     db: Session = Depends(database.get_db),
     current_admin: models.User = Depends(require_admin),
 ):
-    cors_headers = {
-        "Access-Control-Allow-Origin": ALLOWED_ORIGINS[0],
-        "Access-Control-Allow-Credentials": "true",
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    }
+    cors_headers = _cors_headers_for_request(request)
     
     cache_key = f"cache:contest:{contest_id}:analytics:v2"
     cached = _cache_get_json(cache_key)
@@ -4660,6 +5199,7 @@ def get_admin_transactions(
             "phone_number": phone_number,
             "wallet_code": wallet_code,
             "amount_irt": tx.amount_irt,
+            "actual_charged_irr": tx.actual_charged_irr,
             "payload_id": tx.payload_id,
             "tracking_code": tx.tracking_code,
             "status": tx.status,
@@ -4675,6 +5215,207 @@ def get_admin_transactions(
     }
 
 
+@app.post("/admin/certificate-purchases/{purchase_id}/refund")
+def refund_certificate_purchase(
+    purchase_id: int,
+    db: Session = Depends(database.get_db),
+    current_admin: models.User = Depends(require_admin),
+):
+    """Refund a certificate purchase to the user's wallet and remove the purchase row.
+
+    Also deactivates any active CertificateUser issuance for that (user, contest)
+    so the refunded purchase cannot keep unlocking downloads.
+    """
+    try:
+        purchase = (
+            db.query(models.CertificatePurchase)
+            .filter(models.CertificatePurchase.id == purchase_id)
+            .with_for_update()
+            .first()
+        )
+        if not purchase:
+            raise HTTPException(status_code=404, detail="خرید گواهی یافت نشد.")
+
+        user = (
+            db.query(models.User)
+            .filter(models.User.id == purchase.user_id)
+            .with_for_update()
+            .first()
+        )
+        if not user:
+            raise HTTPException(status_code=404, detail="کاربر صاحب خرید یافت نشد.")
+
+        admin_row = current_admin.admin
+        if not admin_row:
+            raise HTTPException(status_code=403, detail="دسترسی ادمین معتبر نیست.")
+
+        refund_irt = int(purchase.amount_paid_irt or 0)
+        if refund_irt <= 0:
+            raise HTTPException(status_code=400, detail="مبلغ خرید برای بازپرداخت معتبر نیست.")
+
+        contest_id = purchase.contest_id
+        user_id = purchase.user_id
+
+        user.wallet_balance = (user.wallet_balance or 0) + refund_irt
+
+        now = utc_now()
+        issuances = (
+            db.query(models.CertificateUser)
+            .join(models.Certificate, models.Certificate.id == models.CertificateUser.certificate_id)
+            .filter(
+                models.CertificateUser.user_id == user_id,
+                models.Certificate.contest_id == contest_id,
+                models.CertificateUser.deleted_at.is_(None),
+                models.CertificateUser.is_active == 1,
+            )
+            .with_for_update()
+            .all()
+        )
+        deactivated_ids = []
+        for issuance in issuances:
+            issuance.is_active = 0
+            issuance.deleted_at = now
+            deactivated_ids.append(issuance.id)
+
+        db.delete(purchase)
+        db.add(
+            models.AdminLog(
+                admin_id=admin_row.id,
+                action="certificate_purchase_refund",
+                target_model="certificate_purchases",
+                target_id=purchase_id,
+                description=(
+                    f"purchase_id={purchase_id}; user_id={user_id}; contest_id={contest_id}; "
+                    f"refunded_irt={refund_irt}; deactivated_issuances={deactivated_ids}"
+                ),
+            )
+        )
+        db.commit()
+        db.refresh(user)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception(f"Failed to refund certificate purchase {purchase_id}")
+        raise HTTPException(status_code=500, detail="خطا در بازپرداخت خرید گواهی.")
+
+    return {
+        "id": purchase_id,
+        "contest_id": contest_id,
+        "user_id": str(user_id),
+        "refunded_irt": refund_irt,
+        "wallet_balance": user.wallet_balance or 0,
+        "deactivated_issuances": deactivated_ids,
+        "message": "مبلغ خرید گواهی به کیف پول کاربر بازگردانده شد.",
+    }
+
+
+@app.post("/admin/transactions/{payment_id}/resolve")
+def resolve_admin_transaction(
+    payment_id: UUID,
+    payload: schemas.BalePaymentResolveRequest,
+    db: Session = Depends(database.get_db),
+    current_admin: models.User = Depends(require_admin),
+):
+    """Resolve a mismatched Bale payment: credit the actual charged amount or mark failed."""
+    try:
+        row = (
+            db.query(models.BaleDirectPayment)
+            .filter(models.BaleDirectPayment.id == payment_id)
+            .with_for_update()
+            .first()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="تراکنش یافت نشد.")
+
+        if row.status != models.BaleDirectPaymentStatus.mismatched.value:
+            raise HTTPException(
+                status_code=400,
+                detail="فقط تراکنش‌های با وضعیت «مغایرت مبلغ» قابل رسیدگی هستند.",
+            )
+
+        user = (
+            db.query(models.User)
+            .filter(models.User.id == row.user_id)
+            .with_for_update()
+            .first()
+        )
+        if not user:
+            raise HTTPException(status_code=404, detail="کاربر صاحب تراکنش یافت نشد.")
+
+        admin_row = current_admin.admin
+        if not admin_row:
+            raise HTTPException(status_code=403, detail="دسترسی ادمین معتبر نیست.")
+
+        note = (payload.note or "").strip() or None
+        credited_irt = 0
+
+        if payload.action == "credit_actual":
+            if not row.actual_charged_irr or int(row.actual_charged_irr) <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="مبلغ واقعی پرداخت‌شده برای این تراکنش ثبت نشده است.",
+                )
+            credited_irt = int(row.actual_charged_irr) // 10
+            if credited_irt <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="مبلغ واقعی برای شارژ کیف پول معتبر نیست.",
+                )
+            user.wallet_balance = (user.wallet_balance or 0) + credited_irt
+            row.status = models.BaleDirectPaymentStatus.paid.value
+            action_name = "bale_payment_resolve_credit_actual"
+            description = (
+                f"payment_id={row.id}; credited_irt={credited_irt}; "
+                f"actual_charged_irr={row.actual_charged_irr}; "
+                f"invoice_amount_irt={row.amount_irt}"
+                + (f"; note={note}" if note else "")
+            )
+        else:
+            row.status = models.BaleDirectPaymentStatus.failed.value
+            action_name = "bale_payment_resolve_mark_failed"
+            description = (
+                f"payment_id={row.id}; actual_charged_irr={row.actual_charged_irr}; "
+                f"invoice_amount_irt={row.amount_irt}"
+                + (f"; note={note}" if note else "")
+            )
+
+        db.add(
+            models.AdminLog(
+                admin_id=admin_row.id,
+                action=action_name,
+                target_model="bale_direct_payments",
+                target_id=None,
+                description=description,
+            )
+        )
+        db.commit()
+        db.refresh(row)
+        db.refresh(user)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception(f"Failed to resolve Bale payment {payment_id}")
+        raise HTTPException(status_code=500, detail="خطا در رسیدگی به تراکنش.")
+
+    return {
+        "id": str(row.id),
+        "status": row.status,
+        "amount_irt": row.amount_irt,
+        "actual_charged_irr": row.actual_charged_irr,
+        "credited_irt": credited_irt if payload.action == "credit_actual" else 0,
+        "wallet_balance": user.wallet_balance or 0,
+        "message": (
+            "مبلغ واقعی به کیف پول کاربر شارژ شد."
+            if payload.action == "credit_actual"
+            else "تراکنش به‌عنوان ناموفق ثبت شد."
+        ),
+    }
+
+
 # ==========================================
 # Bale Direct Payment Init & Webhook
 # ==========================================
@@ -4687,6 +5428,12 @@ def init_bale_payment(
     db: Session = Depends(database.get_db),
     current_user: models.User = Depends(auth.get_current_user)
 ):
+    if not bale_direct.provider_token_configured():
+        logger.error("BALE_PROVIDER_TOKEN is not configured; refusing /bale/init")
+        raise HTTPException(
+            status_code=503,
+            detail="تنظیمات درگاه پرداخت بله کامل نیست. لطفاً بعداً دوباره تلاش کنید.",
+        )
     if payload.amount < models.BALE_DIRECT_MIN_AMOUNT_IRT or payload.amount > models.BALE_DIRECT_MAX_AMOUNT_IRT:
         raise HTTPException(
             status_code=400,
@@ -4723,9 +5470,11 @@ def _process_bale_update(raw: bytes) -> None:
     try:
         update = json.loads(raw)
     except Exception as e:
+        # Malformed JSON will not succeed on retry — acknowledge and drop.
         logger.warning(f"Ignoring malformed Bale update: {e}")
         return
     if isinstance(update, dict):
+        # DB/system errors propagate to the webhook handler (HTTP 500 → Bale retry).
         bale_direct.process_update_dict(update)
 
 async def _handle_bale_webhook(request: Request, secret_candidate: Optional[str]):
@@ -4735,7 +5484,11 @@ async def _handle_bale_webhook(request: Request, secret_candidate: Optional[str]
         return JSONResponse(status_code=403, content={"ok": False})
 
     raw = await request.body()
-    await run_in_threadpool(_process_bale_update, raw)
+    try:
+        await run_in_threadpool(_process_bale_update, raw)
+    except Exception as e:
+        logger.error(f"Bale webhook processing failed (returning 500 for retry): {e}")
+        return JSONResponse(status_code=500, content={"ok": False})
     return {"ok": True}
 
 @app.post("/webhook/bale", include_in_schema=False)

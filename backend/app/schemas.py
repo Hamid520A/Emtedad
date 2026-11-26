@@ -389,6 +389,7 @@ class MyTransactionOut(BaseModel):
     amount_irt: int
     status: Literal["pending", "paid", "failed", "expired", "mismatched"]
     created_at: Optional[datetime] = None
+    deep_link: Optional[str] = None
 
     @field_serializer("created_at", when_used="json")
     def serialize_utc(self, value: Optional[datetime]) -> Optional[str]:
@@ -403,6 +404,12 @@ class MyTransactionsResponse(BaseModel):
     wallet_code: Optional[int] = None
     total_count: int
     items: List[MyTransactionOut]
+
+
+class BalePaymentResolveRequest(BaseModel):
+    action: Literal["credit_actual", "mark_failed"]
+    note: Optional[str] = Field(None, max_length=1000)
+
 
 # ==========================================
 # Certificates
@@ -420,6 +427,31 @@ class CertificateTemplateUpdate(BaseModel):
     signer_3_name: Optional[str] = Field(None, max_length=255)
     signer_3_title: Optional[str] = Field(None, max_length=255)
     signer_3_signature_url: Optional[str] = Field(None, max_length=500)
+
+    @field_validator(
+        "certificate_bg_url",
+        "certificate_logo_url",
+        "signer_signature_url",
+        "signer_2_signature_url",
+        "signer_3_signature_url",
+        mode="after",
+    )
+    @classmethod
+    def validate_certificate_image_urls(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        text = v.strip() if isinstance(v, str) else ""
+        if not text:
+            return text
+        from app.services.certificate_image_url import (
+            UnsafeCertificateImageURL,
+            assert_safe_certificate_image_url,
+        )
+
+        try:
+            return assert_safe_certificate_image_url(text)
+        except UnsafeCertificateImageURL as e:
+            raise ValueError(str(e)) from e
 
 class CertificatePurchaseResponse(BaseModel):
     message: str

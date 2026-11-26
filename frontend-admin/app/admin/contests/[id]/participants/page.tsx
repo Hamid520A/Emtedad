@@ -11,6 +11,9 @@ import {
   CheckCircle2, XCircle
 } from 'lucide-react';
 
+/** Must match backend `_certificate_eligibility` (score >= 70). */
+const MIN_CERTIFICATE_SCORE = 70;
+
 export default function ParticipantsPage() {
   const router = useRouter();
   const pathParams = useParams(); 
@@ -151,7 +154,7 @@ export default function ParticipantsPage() {
       ];
       if (hasCertificate) {
         // 🌟 فیکس: استفاده از نوع گواهی مسابقه در فایل اکسل
-        const certStatus = user.score >= 50 ? getCertLabel(contest.certificate_type) : 'عدم احراز';
+        const certStatus = user.score >= MIN_CERTIFICATE_SCORE ? getCertLabel(contest.certificate_type) : 'عدم احراز';
         rowData.push(certStatus);
       }
       return rowData;
@@ -411,7 +414,7 @@ export default function ParticipantsPage() {
                       {/* 🌟 فیکس محاسبه نوع گواهی بر اساس دیتای مسابقه */}
                       {hasCertificate && (
                         <td className="py-4">
-                          {user.score >= 50 ? (
+                          {user.score >= MIN_CERTIFICATE_SCORE ? (
                             <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${getCertStyle(contest.certificate_type)}`}>
                               لوح {getCertLabel(contest.certificate_type)}
                             </span>
@@ -420,7 +423,7 @@ export default function ParticipantsPage() {
                       )}
 
                       <td className="py-4 text-center">
-                        <span className={`font-black text-sm ${user.score >= 50 ? 'text-emerald-600' : 'text-red-500'}`}>{user.score}%</span>
+                        <span className={`font-black text-sm ${user.score >= MIN_CERTIFICATE_SCORE ? 'text-emerald-600' : 'text-red-500'}`}>{user.score}%</span>
                       </td>
                     </tr>
                   ))
@@ -460,7 +463,7 @@ export default function ParticipantsPage() {
                 </div>
                 <div className="bg-gray-50 px-3 py-2 rounded-xl text-center min-w-[3rem]">
                   <span className="block text-[9px] font-bold text-gray-400 dark:text-slate-400 dark:text-slate-400 mb-0.5">نمره</span>
-                  <span className={`font-black text-base ${user.score >= 50 ? 'text-[#1a2e44] dark:text-slate-100 dark:text-slate-100' : 'text-red-500'}`}>{user.score}%</span>
+                  <span className={`font-black text-base ${user.score >= MIN_CERTIFICATE_SCORE ? 'text-[#1a2e44] dark:text-slate-100 dark:text-slate-100' : 'text-red-500'}`}>{user.score}%</span>
                 </div>
               </div>
             ))

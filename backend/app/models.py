@@ -37,7 +37,7 @@ class User(Base):
     last_name = Column(String(255), nullable=True)
     phone_number = Column(String(20), unique=True, index=True)
     wallet_code = Column(Integer, unique=True, index=True, nullable=True)
-    wallet_balance = Column(Integer, nullable=False, default=0, server_default="0")
+    wallet_balance = Column(BigInteger, nullable=False, default=0, server_default="0")
     password = Column(String(255), nullable=False)
     national_id = Column(String(20), unique=True, index=True)
     is_iranian = Column(Boolean, default=True)

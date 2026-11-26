@@ -1,11 +1,12 @@
 # backend/app/services/bale_direct.py
 import os
+import re
 import uuid
 import requests
 import logging
 import traceback
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError
 from app import models, database
@@ -16,6 +17,18 @@ BALE_API_BASE = "https://tapi.bale.ai/bot"
 BALE_TIMEOUT = (5, 15)
 POLL_HTTP_TIMEOUT = (10, 12)
 
+# payload_id is uuid4().hex (32 hex) — also accept dashed UUID form from copy/paste.
+_PAYLOAD_ID_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+
+EMPTY_START_INSTRUCTIONS = (
+    "فاکتور به‌صورت خودکار باز نشد.\n\n"
+    "لطفاً یکی از این دو کار را انجام دهید:\n"
+    "۱) از وب‌سایت امتداد، دکمه «تکمیل پرداخت» را بزنید.\n"
+    "۲) شناسه فاکتور را از صفحه کیف پول کپی کرده و همین‌جا در ربات ارسال کنید."
+)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -25,8 +38,14 @@ def _token() -> str:
     return os.getenv("BALE_BOT_TOKEN", "").strip()
 
 
-def _provider_token() -> str:
-    return os.getenv("BALE_PROVIDER_TOKEN", "WALLET-TEST-1111111111111111").strip()
+def _provider_token() -> Optional[str]:
+    token = os.getenv("BALE_PROVIDER_TOKEN", "").strip()
+    return token or None
+
+
+def provider_token_configured() -> bool:
+    """True when BALE_PROVIDER_TOKEN is set (no test-token fallback)."""
+    return _provider_token() is not None
 
 
 def _bot_username() -> str:
@@ -111,11 +130,54 @@ def create_payment(db: Session, user_id: uuid.UUID, amount_irt: int) -> models.B
     return new_payment
 
 
+def normalize_payload_id(raw: str) -> str:
+    """Strip whitespace/dashes; return lowercase hex suitable for lookup."""
+    return (raw or "").strip().replace("-", "").lower()
+
+
+def is_valid_payload_id(raw: str) -> bool:
+    """True when text looks like a Bale invoice payload_id (never guess from DB)."""
+    text = (raw or "").strip()
+    if not text or not _PAYLOAD_ID_RE.match(text):
+        return False
+    return len(normalize_payload_id(text)) == 32
+
+
+def extract_payload_id_from_text(text: str) -> Tuple[Optional[str], bool]:
+    """Parse chat text into (payload_id_or_None, is_empty_start).
+
+    - `/start` with no arg → empty start (needs instructions)
+    - `/start <payload>` with valid payload → that payload
+    - `/start <garbage>` → empty start (do not attach any invoice)
+    - plain valid payload → that payload
+    - anything else → (None, False) — ignore
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None, False
+
+    if raw.startswith("/start"):
+        parts = raw.split(maxsplit=1)
+        if len(parts) == 1:
+            return None, True
+        candidate = parts[1].strip()
+        if is_valid_payload_id(candidate):
+            return normalize_payload_id(candidate), False
+        return None, True
+
+    if is_valid_payload_id(raw):
+        return normalize_payload_id(raw), False
+
+    return None, False
+
+
 def get_by_payload(db: Session, payload_id: str) -> Optional[models.BaleDirectPayment]:
     raw = (payload_id or "").strip()
     if not raw:
         return None
-    compact = raw.replace("-", "")
+    compact = normalize_payload_id(raw)
+    if not compact:
+        return None
     return db.query(models.BaleDirectPayment).filter(
         models.BaleDirectPayment.payload_id.in_([raw, compact])
     ).first()
@@ -146,12 +208,16 @@ def _post(method: str, payload: Dict[str, Any], timeout=BALE_TIMEOUT) -> Optiona
 
 
 def send_invoice(chat_id: int, title: str, description: str, payload_id: str, amount_irr: int):
+    token = _provider_token()
+    if not token:
+        logger.error("BALE_PROVIDER_TOKEN is not set; refusing sendInvoice")
+        return None
     start = str(payload_id).replace("-", "")
     return _post("sendInvoice", {
         "chat_id": chat_id,
         "title": title,
         "description": description,
-        "provider_token": _provider_token(),
+        "provider_token": token,
         "payload": start,
         "start_parameter": start,
         "currency": "IRR",
@@ -171,6 +237,34 @@ def answer_pre_checkout(query_id: str, ok: bool, error_message: str = ""):
 
 def send_message(chat_id: int, text: str):
     return _post("sendMessage", {"chat_id": chat_id, "text": text})
+
+
+def _admin_chat_id() -> Optional[int]:
+    raw = os.getenv("BALE_ADMIN_CHAT_ID", "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("BALE_ADMIN_CHAT_ID is not an integer chat id")
+        return None
+
+
+def _sanitize_update_for_log(update: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy an update for logs/alerts without mutating the live payload."""
+    import copy
+
+    return copy.deepcopy(update)
+
+
+def _alert_admin(text: str) -> None:
+    chat_id = _admin_chat_id()
+    if chat_id is None:
+        return
+    try:
+        send_message(chat_id, text[:3500])
+    except Exception as e:
+        logger.error(f"Failed to send Bale admin alert: {e}")
 
 
 def delete_webhook():
@@ -245,8 +339,44 @@ def complete_payment(db: Session, payload_id: str, charge_id: str, charged_irr: 
     return row
 
 
+def _offer_invoice_for_payload(db: Session, chat_id: int, payload_id: str) -> None:
+    """Look up an explicit payload_id and send the invoice when still pending."""
+    row = get_by_payload(db, payload_id)
+    if not row:
+        send_message(
+            chat_id,
+            "شناسه فاکتور یافت نشد.\n"
+            "لطفاً از صفحه کیف پول امتداد شناسه را دوباره کپی کنید یا فاکتور جدید بسازید.",
+        )
+        return
+
+    if row.status != models.BaleDirectPaymentStatus.pending.value or is_expired(row):
+        msg = (
+            "این فاکتور قبلاً پرداخت شده است."
+            if row.status == models.BaleDirectPaymentStatus.paid.value
+            else "این فاکتور منقضی شده است. لطفاً از پنل کاربری فاکتور جدید بسازید."
+        )
+        send_message(chat_id, msg)
+        return
+
+    amount_irr = irt_to_irr(row.amount_irt)
+    title = "شارژ کیف پول امتداد"
+    desc = f"شارژ کیف پول به مبلغ {row.amount_irt:,} تومان"
+    res = send_invoice(chat_id, title, desc, row.payload_id, amount_irr)
+    if not res:
+        send_message(
+            chat_id,
+            "❌ خطا در صدور فاکتور بانکی بله. لطفاً از صحت توکن پرداخت (BALE_PROVIDER_TOKEN) در BotFather اطمینان حاصل کنید.",
+        )
+
+
 def process_update_dict(update: Dict[str, Any]) -> None:
-    """پردازش یکپارچه آپدیت‌های بله (مشترک بین Webhook و Poller)"""
+    """پردازش یکپارچه آپدیت‌های بله (مشترک بین Webhook و Poller).
+
+    Expected business outcomes (unknown invoice, expired, etc.) are handled in-place.
+    Transient DB/system errors (OperationalError, lock_timeout, unexpected exceptions)
+    are re-raised so webhook/poller callers can retry instead of acknowledging success.
+    """
     logger.info(f"Bale update received: {update}")
     db = database.SessionLocal()
     try:
@@ -255,52 +385,13 @@ def process_update_dict(update: Dict[str, Any]) -> None:
             chat_id = (message.get("chat") or {}).get("id")
             text = (message.get("text") or "").strip()
 
-            # ۱. دستور /start (با پارامتر یا بدون پارامتر در وب بله)
-            if chat_id is not None and text.startswith("/start"):
-                parts = text.split()
-                payload_id = parts[1].replace("-", "") if len(parts) > 1 else ""
-
-                row = get_by_payload(db, payload_id) if payload_id else None
-
-                # 🌟 راه‌حل باگ نسخه وب بله: اگر /start خالی آمد، آخرین فاکتور pending که در ۵ دقیقه اخیر ساخته شده را پیدا کن
-                if not row and not payload_id:
-                    five_min_ago = _now() - timedelta(minutes=5)
-                    recent_pending = (
-                        db.query(models.BaleDirectPayment)
-                        .filter(
-                            models.BaleDirectPayment.status == models.BaleDirectPaymentStatus.pending.value,
-                            models.BaleDirectPayment.created_at >= five_min_ago,
-                        )
-                        .order_by(models.BaleDirectPayment.created_at.desc())
-                        .all()
-                    )
-                    # اگر فقط یک فاکتور تازه در انتظار است، همان را باز کن
-                    if len(recent_pending) == 1:
-                        row = recent_pending[0]
-                        payload_id = row.payload_id
-
-                if not row:
-                    send_message(
-                        chat_id,
-                        "برای دریافت فاکتور، لطفاً ابتدا از داخل پروفایل بخش کیف پول مبلغ را وارد کرده و دکمه پرداخت را بزنید."
-                    )
-                elif row.status != models.BaleDirectPaymentStatus.pending.value or is_expired(row):
-                    msg = (
-                        "این فاکتور قبلاً پرداخت شده است."
-                        if row.status == models.BaleDirectPaymentStatus.paid.value
-                        else "این فاکتور منقضی شده است. لطفاً از پنل کاربری فاکتور جدید بسازید."
-                    )
-                    send_message(chat_id, msg)
-                else:
-                    amount_irr = irt_to_irr(row.amount_irt)
-                    title = "شارژ کیف پول امتداد"
-                    desc = f"شارژ کیف پول به مبلغ {row.amount_irt:,} تومان"
-                    res = send_invoice(chat_id, title, desc, row.payload_id, amount_irr)
-                    if not res:
-                        send_message(
-                            chat_id,
-                            "❌ خطا در صدور فاکتور بانکی بله. لطفاً از صحت توکن پرداخت (BALE_PROVIDER_TOKEN) در BotFather اطمینان حاصل کنید."
-                        )
+            # ۱. /start یا شناسه فاکتور صریح — هرگز فاکتور را بدون payload_id به چت وصل نکن
+            if chat_id is not None and text:
+                payload_id, is_empty_start = extract_payload_id_from_text(text)
+                if is_empty_start:
+                    send_message(chat_id, EMPTY_START_INSTRUCTIONS)
+                elif payload_id:
+                    _offer_invoice_for_payload(db, chat_id, payload_id)
 
             # ۲. رویداد پرداخت موفق (successful_payment)
             successful = message.get("successful_payment")
@@ -311,7 +402,10 @@ def process_update_dict(update: Dict[str, Any]) -> None:
                     or successful.get("telegram_payment_charge_id")
                     or ""
                 ).strip()
-                charged_irr = int(successful.get("total_amount") or 0)
+                try:
+                    charged_irr = int(successful.get("total_amount") or 0)
+                except (TypeError, ValueError):
+                    charged_irr = 0
 
                 if pay_payload and charge_id and charged_irr > 0:
                     result_row = complete_payment(db, pay_payload, charge_id, charged_irr)
@@ -328,6 +422,23 @@ def process_update_dict(update: Dict[str, Any]) -> None:
                         )
                     else:
                         send_message(chat_id, "❌ خطا در پردازش پرداخت. لطفاً با پشتیبانی تماس بگیرید.")
+                else:
+                    sanitized = _sanitize_update_for_log(update)
+                    logger.critical(
+                        "Malformed Bale successful_payment (missing payload/charge_id/amount); "
+                        "funds may be stranded. update=%s",
+                        sanitized,
+                    )
+                    _alert_admin(
+                        "🚨 هشدار بحرانی بله: successful_payment ناقص دریافت شد "
+                        "(بدون invoice_payload / charge_id / مبلغ معتبر).\n"
+                        "ممکن است مبلغی از کاربر کسر شده و کیف پول شارژ نشده باشد.\n"
+                        f"chat_id={chat_id}\n"
+                        f"payload={pay_payload or '—'}\n"
+                        f"charge_id={charge_id or '—'}\n"
+                        f"total_amount={charged_irr}\n"
+                        f"update={sanitized}"
+                    )
 
         # ۳. تاییدیه پیش از کسر وجه (pre_checkout_query)
         pre_checkout = update.get("pre_checkout_query")
@@ -349,8 +460,13 @@ def process_update_dict(update: Dict[str, Any]) -> None:
                     else:
                         answer_pre_checkout(query_id, True)
 
+    except (OperationalError, RuntimeError) as e:
+        db.rollback()
+        logger.error(f"Bale update DB/system failure (will retry): {e}\n{traceback.format_exc()}")
+        raise
     except Exception as e:
         db.rollback()
-        logger.error(f"Bale update processing failed: {e}\n{traceback.format_exc()}")
+        logger.error(f"Bale update processing failed (will retry): {e}\n{traceback.format_exc()}")
+        raise
     finally:
         db.close()

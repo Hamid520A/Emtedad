@@ -20,11 +20,14 @@ type Transaction = {
   phone_number: string | null;
   wallet_code: number | null;
   amount_irt: number;
+  actual_charged_irr: number | null;
   payload_id: string;
   tracking_code: string | null;
   status: TransactionStatus;
   created_at: string | null;
 };
+
+type ResolveAction = 'credit_actual' | 'mark_failed';
 
 type StatusCounts = Record<TransactionStatus, number>;
 
@@ -116,6 +119,7 @@ export default function AdminPaymentsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(true);
   const [copiedText, setCopiedText] = useState<string | null>(null);
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
   const latestRequestRef = useRef(0);
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
@@ -208,6 +212,66 @@ export default function AdminPaymentsPage() {
     ? 'هنوز هیچ فاکتور پرداختی در سیستم ثبت نشده است.'
     : `هیچ فاکتوری در وضعیت «${STATUS_META[activeTab]?.label}» وجود ندارد.`;
 
+  const actualPaidIrt = (tx: Transaction) =>
+    tx.actual_charged_irr != null ? Math.floor(Number(tx.actual_charged_irr) / 10) : null;
+
+  const handleResolve = async (tx: Transaction, action: ResolveAction) => {
+    const actual = actualPaidIrt(tx);
+    const confirmMsg =
+      action === 'credit_actual'
+        ? `آیا از شارژ مبلغ واقعی (${actual != null ? formatAmount(actual) : 'نامشخص'}) به کیف پول «${tx.user_name}» مطمئن هستید؟`
+        : `آیا از رد تراکنش «${tx.user_name}» (بدون شارژ کیف پول) مطمئن هستید؟`;
+    if (!window.confirm(confirmMsg)) return;
+
+    setResolvingId(tx.id);
+    try {
+      const res = await api.post(`/admin/transactions/${tx.id}/resolve`, { action });
+      toast.success(res.data?.message || 'تراکنش با موفقیت رسیدگی شد');
+      await fetchTransactions();
+    } catch (error: any) {
+      toast.error(error.response?.data?.detail || 'خطا در رسیدگی به تراکنش');
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const MismatchActions = ({ tx }: { tx: Transaction }) => {
+    if (tx.status !== 'mismatched') return null;
+    const actual = actualPaidIrt(tx);
+    const busy = resolvingId === tx.id;
+    return (
+      <div className="mt-2 space-y-2">
+        <p className="text-[11px] font-bold text-purple-600 dark:text-purple-300">
+          مبلغ واقعی پرداخت‌شده:{' '}
+          {actual != null ? formatAmount(actual) : 'ثبت نشده'}
+          {tx.amount_irt !== actual && actual != null ? (
+            <span className="text-gray-400 dark:text-slate-500"> (فاکتور: {formatAmount(tx.amount_irt)})</span>
+          ) : null}
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={busy || actual == null || actual <= 0}
+            onClick={() => handleResolve(tx, 'credit_actual')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition"
+          >
+            {busy ? <RefreshCw size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+            تایید و شارژ مبلغ واقعی
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => handleResolve(tx, 'mark_failed')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 transition"
+          >
+            {busy ? <RefreshCw size={12} className="animate-spin" /> : <XCircle size={12} />}
+            رد تراکنش
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="min-h-screen bg-[#faf9f6] dark:bg-[#0b0f19] text-[#1a2e44] dark:text-slate-100 font-sans pb-10" dir="rtl">
       <header className="p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -294,16 +358,17 @@ export default function AdminPaymentsPage() {
                   <th className="pb-4 font-black">شناسه فاکتور (Payload)</th>
                   <th className="pb-4 font-black">کد رهگیری بله</th>
                   <th className="pb-4 font-black">تاریخ ثبت</th>
+                  <th className="pb-4 font-black">اقدام</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-50 dark:divide-slate-800/60 text-sm">
                 {loading && transactions.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="text-center py-10 text-gray-400 dark:text-slate-400 font-bold">در حال بارگذاری تراکنش‌ها...</td>
+                    <td colSpan={9} className="text-center py-10 text-gray-400 dark:text-slate-400 font-bold">در حال بارگذاری تراکنش‌ها...</td>
                   </tr>
                 ) : transactions.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="text-center py-10 text-gray-400 dark:text-slate-400 font-bold">{emptyMessage}</td>
+                    <td colSpan={9} className="text-center py-10 text-gray-400 dark:text-slate-400 font-bold">{emptyMessage}</td>
                   </tr>
                 ) : (
                   transactions.map((tx) => (
@@ -311,7 +376,14 @@ export default function AdminPaymentsPage() {
                       <td className="py-4 font-bold">{tx.user_name}</td>
                       <td className="py-4 font-bold text-gray-500 dark:text-slate-400 font-mono tracking-wider" dir="ltr">{tx.phone_number || '---'}</td>
                       <td className="py-4 font-mono text-gray-500 dark:text-slate-400">{tx.wallet_code ?? '---'}</td>
-                      <td className="py-4 font-black text-[#c5a059]">{formatAmount(tx.amount_irt)}</td>
+                      <td className="py-4 font-black text-[#c5a059]">
+                        <div>{formatAmount(tx.amount_irt)}</div>
+                        {tx.status === 'mismatched' && actualPaidIrt(tx) != null && (
+                          <div className="text-[10px] font-bold text-purple-600 dark:text-purple-300 mt-1">
+                            واقعی: {formatAmount(actualPaidIrt(tx)!)}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-4">
                         <StatusBadge status={tx.status} />
                       </td>
@@ -343,6 +415,9 @@ export default function AdminPaymentsPage() {
                         )}
                       </td>
                       <td className="py-4 text-xs font-bold text-gray-500 dark:text-slate-400">{formatDateTime(tx.created_at)}</td>
+                      <td className="py-4 align-top min-w-[12rem]">
+                        <MismatchActions tx={tx} />
+                      </td>
                     </tr>
                   ))
                 )}
@@ -374,6 +449,7 @@ export default function AdminPaymentsPage() {
                   <span className="font-black text-[#c5a059]">{formatAmount(tx.amount_irt)}</span>
                   <span className="text-gray-400 font-bold">کیف پول: {tx.wallet_code ?? '---'}</span>
                 </div>
+                <MismatchActions tx={tx} />
                 <div className="pt-2 border-t border-gray-50 dark:border-slate-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                   <button
                     type="button"
