@@ -859,7 +859,7 @@ export default function ContestLandingPage() {
                     rel="noopener noreferrer"
                     className="bg-[#1a2e44] dark:bg-[#c5a059] text-white p-3 rounded-2xl text-xs font-black flex items-center justify-center gap-2 shadow-sm hover:opacity-90 transition active:scale-95"
                   >
-                    <ExternalLink size={16} /> مشاهده جزوه
+                    <ExternalLink size={16} /> دانلود جزوه
                   </a>
                 </div>
               </div>
