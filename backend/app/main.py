@@ -1972,6 +1972,30 @@ def get_contest_detail(
         response_content["sms_message"] = contest.sms_message
     return JSONResponse(status_code=200, headers=cors_headers, content=response_content)
 
+_PIN_LAST_OPTION_RE = re.compile(
+    r"(همه[\u200c\s]*ی?[\s]+موارد|تمامی?[\s]+موارد|هیچ[\u200c\s]*(کدام|یک))"
+)
+_POSITIONAL_OPTION_RE = re.compile(
+    r"(گزینه[\u200c\s]*های?[\s]*(الف|ب|ج|د|[1-4]|[۱-۴])|(الف|ب|ج|د)[\s]+و[\s]+(الف|ب|ج|د)|هر[\s]+دو[\s]*(گزینه|مورد))"
+)
+
+
+def _shuffle_question_options(options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    ordered = sorted(options, key=lambda option: option["id"])
+    if any(_POSITIONAL_OPTION_RE.search(opt["title"] or "") for opt in ordered):
+        return ordered
+
+    pinned_last = []
+    normal = []
+    for opt in ordered:
+        if _PIN_LAST_OPTION_RE.search(opt["title"] or ""):
+            pinned_last.append(opt)
+        else:
+            normal.append(opt)
+
+    random.shuffle(normal)
+    return normal + pinned_last
+
 @app.get("/contests/{contest_id}/questions", response_model=List[schemas.RandomizedQuestion])
 def get_questions_list(
     contest_id: int, 
@@ -2070,7 +2094,7 @@ def get_questions_list(
         ]
         # Temporary: keep insertion order. "Options A and B are correct" assumes this order.
         # random.shuffle(options)
-        options.sort(key=lambda option: option["id"])
+        options = _shuffle_question_options(options)
         
         processed_questions.append({
             "id": q.id,
