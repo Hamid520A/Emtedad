@@ -2,8 +2,13 @@ import glob
 import os
 import re
 import secrets
+import sys
 import zipfile
 import xml.etree.ElementTree as ET
+
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if APP_ROOT not in sys.path:
+    sys.path.insert(0, APP_ROOT)
 
 from sqlalchemy.exc import IntegrityError
 
@@ -35,7 +40,6 @@ def normalize_phone(raw: str) -> str:
 
 def normalize_nid(raw: str):
     s = re.sub(r"[\s\-]+", "", to_ascii_digits(raw))
-    # نادیده گرفتن مقادیر خالی یا ساختگی مثل 000 یا 0000000000
     if not s or len(s) < 5 or len(set(s)) == 1:
         return None
     return s
@@ -63,7 +67,6 @@ def _col_ref_to_idx(cell_ref: str) -> int:
 
 
 def iter_xlsx_rows(path: str):
-    """خواندن فایل xlsx بدون نیاز به openpyxl (صرفاً با کتابخانه استاندارد پایتون)."""
     with zipfile.ZipFile(path, "r") as z:
         shared_strings = []
         if "xl/sharedStrings.xml" in z.namelist():
@@ -130,25 +133,8 @@ def iter_xlsx_rows(path: str):
 
 
 def iter_records_from_file(path: str):
-    """استخراج یکپارچه (first_name, last_name, nid, phone, gender) از csv یا xlsx."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".csv":
-        with open(path, mode="r", encoding="utf-16") as f:
-            next(f, None)
-            next(f, None)
-            next(f, None)
-            for line in f:
-                row = line.strip("\r\n").split("\t")
-                if len(row) < 7:
-                    continue
-                yield (
-                    row[0].strip(),
-                    row[1].strip(),
-                    normalize_nid(row[2]),
-                    normalize_phone(row[3]),
-                    map_gender(row[6]),
-                )
-    elif ext == ".xlsx":
+    """تشخیص خودکار محتوای فایل (اکسل واقعی یا متن UTF-16) بدون وابستگی به پسوند."""
+    if zipfile.is_zipfile(path):
         rows = iter_xlsx_rows(path)
         header = next(rows, None)
         if not header:
@@ -175,6 +161,22 @@ def iter_records_from_file(path: str):
             phone = normalize_phone(row[idx_phone]) if idx_phone < len(row) else ""
             gender = map_gender(row[idx_gender]) if idx_gender is not None and idx_gender < len(row) else None
             yield (first_name, last_name, nid, phone, gender)
+    else:
+        with open(path, mode="r", encoding="utf-16") as f:
+            next(f, None)
+            next(f, None)
+            next(f, None)
+            for line in f:
+                row = line.strip("\r\n").split("\t")
+                if len(row) < 7:
+                    continue
+                yield (
+                    row[0].strip(),
+                    row[1].strip(),
+                    normalize_nid(row[2]),
+                    normalize_phone(row[3]),
+                    map_gender(row[6]),
+                )
 
 
 def _natural_sort_key(path: str):
@@ -183,7 +185,6 @@ def _natural_sort_key(path: str):
 
 
 def _flush_batch(db, batch):
-    """ذخیره دسته‌ای؛ اگر تداخل هم‌زمان رخ داد تک‌به‌تک و ایمن ذخیره می‌کند."""
     if not batch:
         return 0
     try:
@@ -207,8 +208,14 @@ def _flush_batch(db, batch):
 
 def import_all_legacy_users(data_dir: str = DATA_DIR):
     files = sorted(
-        glob.glob(os.path.join(data_dir, "*.csv"))
-        + glob.glob(os.path.join(data_dir, "*.xlsx")),
+        [
+            p
+            for p in (
+                glob.glob(os.path.join(data_dir, "*.csv"))
+                + glob.glob(os.path.join(data_dir, "*.xlsx"))
+            )
+            if not os.path.basename(p).startswith("~$")
+        ],
         key=_natural_sort_key,
     )
     if not files:
@@ -254,7 +261,6 @@ def import_all_legacy_users(data_dir: str = DATA_DIR):
                     file_skipped += 1
                     continue
 
-                # تولید wallet_code کاملاً یکتا با چک زنده در دیتابیس
                 while True:
                     new_wallet_code = str(secrets.randbelow(900_000) + 100_000)
                     if new_wallet_code in existing_wallet_codes:

@@ -5,6 +5,10 @@ import sys
 import zipfile
 import xml.etree.ElementTree as ET
 
+APP_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if APP_ROOT not in sys.path:
+    sys.path.insert(0, APP_ROOT)
+
 from sqlalchemy.exc import IntegrityError
 
 from app.database import SessionLocal
@@ -14,28 +18,12 @@ DATA_DIR = "/app/data-injection"
 BATCH_SIZE = 500
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
-# بعد از ساختن مسابقات در پنل ادمین، آیدی دیتابیس هر مرحله را اینجا بگذارید
-# (یا به صورت تکی با دستور: python import_legacy_scores.py <stage> <contest_id> اجرا کنید)
 CONTEST_ID_MAP = {
     # "1": 22,
     # "2": 23,
-    # "3": 24,
-    # "4": 25,
-    # "5": 26,
-    # "6": 27,
-    # "7": 28,
-    # "8": 29,
-    # "9": 30,
-    # "10": 31,
-    # "11": 32,
-    # "13": 33,
-    # "14": 34,
-    # "15": 35,
-    # "16": 36,
+    # ...
 }
 
-# اگر سقف نمره خام یک مرحله را می‌خواهید دستی مشخص کنید اینجا بگذارید؛
-# در غیر این صورت اسکریپت خودکار بیشینه نمره خام همان مرحله را از فایل‌ها محاسبه می‌کند.
 MAX_SCORE_OVERRIDE = {
     # "2": 130.0,
     # "13": 130.0,
@@ -150,11 +138,16 @@ def _natural_sort_key(path: str):
 
 
 def get_stage_files(data_dir: str = DATA_DIR):
-    """گروه‌بندی خودکار فایل‌ها بر اساس شماره مرحله (مثلاً 3-1.xlsx و 3-2.xlsx -> '3')."""
     groups = {}
     all_files = sorted(
-        glob.glob(os.path.join(data_dir, "*.csv"))
-        + glob.glob(os.path.join(data_dir, "*.xlsx")),
+        [
+            p
+            for p in (
+                glob.glob(os.path.join(data_dir, "*.csv"))
+                + glob.glob(os.path.join(data_dir, "*.xlsx"))
+            )
+            if not os.path.basename(p).startswith("~$")
+        ],
         key=_natural_sort_key,
     )
     for path in all_files:
@@ -171,27 +164,7 @@ def extract_stage_rows(files):
     """استخراج (phone, nid, raw_score, csv_ans_count) برای همه فایل‌های یک مرحله."""
     records = []
     for path in files:
-        ext = os.path.splitext(path)[1].lower()
-        if ext == ".csv":
-            with open(path, mode="r", encoding="utf-16") as f:
-                next(f, None)
-                next(f, None)
-                next(f, None)
-                for line in f:
-                    row = line.strip("\r\n").split("\t")
-                    if len(row) < 33:
-                        continue
-                    phone = normalize_phone(row[3])
-                    nid = normalize_nid(row[2])
-                    try:
-                        raw_score = float(to_ascii_digits(row[32]))
-                    except ValueError:
-                        raw_score = 0.0
-                    ans_count = sum(
-                        1 for i in range(7, 30) if i < len(row) and row[i].strip()
-                    )
-                    records.append((phone, nid, raw_score, ans_count))
-        elif ext == ".xlsx":
+        if zipfile.is_zipfile(path):
             rows = iter_xlsx_rows(path)
             header = next(rows, None)
             if not header:
@@ -230,6 +203,25 @@ def extract_stage_rows(files):
                 except ValueError:
                     raw_score = 0.0
                 records.append((phone, nid, raw_score, None))
+        else:
+            with open(path, mode="r", encoding="utf-16") as f:
+                next(f, None)
+                next(f, None)
+                next(f, None)
+                for line in f:
+                    row = line.strip("\r\n").split("\t")
+                    if len(row) < 33:
+                        continue
+                    phone = normalize_phone(row[3])
+                    nid = normalize_nid(row[2])
+                    try:
+                        raw_score = float(to_ascii_digits(row[32]))
+                    except ValueError:
+                        raw_score = 0.0
+                    ans_count = sum(
+                        1 for i in range(7, 30) if i < len(row) and row[i].strip()
+                    )
+                    records.append((phone, nid, raw_score, ans_count))
     return records
 
 
@@ -263,8 +255,9 @@ def inspect_all_stages(data_dir: str = DATA_DIR):
         raw_scores = [r[2] for r in records]
         max_s = max(raw_scores) if raw_scores else 0
         min_s = min(raw_scores) if raw_scores else 0
+        fmt = "UTF16-TSV" if any(r[3] is not None for r in records) else "XLSX"
         print(
-            f"Stage {stage:>2} | files={len(files):>2} | rows={len(records):>6} "
+            f"Stage {stage:>2} ({fmt:<9}) | files={len(files):>2} | rows={len(records):>6} "
             f"| score min={min_s:.0f}, max={max_s:.0f}"
         )
 
@@ -293,7 +286,6 @@ def import_stage_scores(stage: str, target_contest_id: int, data_dir: str = DATA
             print("No records found.")
             return
 
-        # تعیین سقف نمره برای تبدیل به درصد (برای xlsx)
         is_csv_stage = any(r[3] is not None for r in records)
         if not is_csv_stage:
             max_score = MAX_SCORE_OVERRIDE.get(
