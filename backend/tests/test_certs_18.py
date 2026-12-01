@@ -22,7 +22,7 @@ from app.models import (
 )
 import jdatetime
 
-TARGET_CONTEST_ID = 23
+TARGET_CONTEST_ID = 8
 MIN_SCORE = 70
 # Empty = use the generated blank ornamental plate (do NOT point at a previously
 # rendered certificate PNG — those bake old text into the "background").
