@@ -928,59 +928,70 @@ def _build_certificate_render_data(
         ),
     )
 
+def _prepare_signature_for_light_bg(sig_img: Image.Image) -> Image.Image:
+    """Trim transparent padding and darken light strokes (e.g. light-gold sign.png) for white paper."""
+    rgba = sig_img.convert("RGBA")
+    bbox = rgba.getbbox()
+    if bbox:
+        rgba = rgba.crop(bbox)
+
+    pixels = list(rgba.getdata())
+    visible = [p for p in pixels if p[3] > 35]
+    if not visible:
+        return rgba
+
+    avg_luma = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b, _ in visible) / len(visible)
+    if avg_luma <= 125:
+        return rgba
+
+    # Re-ink faint/light signatures to deep navy while preserving smooth alpha edges.
+    darkened = [
+        (26, 46, 68, min(255, int(a * 1.25))) if a > 12 else (0, 0, 0, 0)
+        for _, _, _, a in pixels
+    ]
+    out = Image.new("RGBA", rgba.size)
+    out.putdata(darkened)
+    return out
+
+
 def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
-    """Blank prestigious Iranian-style certificate plate (no baked-in text, no content panel)."""
-    GOLD = (232, 200, 114, 255)
-    GOLD_DIM = (184, 155, 90, 255)
-    NAVY_TOP = (18, 36, 58)
-    NAVY_BOT = (10, 22, 38)
+    """Clean white Iranian-style certificate plate with a sharp black ornamental frame."""
+    s = width / 1200.0
+    def P(v: float) -> int:
+        return int(round(v * s))
 
-    img = Image.new("RGBA", (width, height), (*NAVY_BOT, 255))
+    WHITE = (255, 255, 255, 255)
+    BLACK = (17, 24, 39, 255)       # #111827
+    CHARCOAL = (55, 65, 81, 255)    # #374151
+    SLATE = (107, 114, 128, 255)    # #6B7280
+
+    img = Image.new("RGBA", (width, height), WHITE)
     draw = ImageDraw.Draw(img)
 
-    for y in range(height):
-        t = y / max(height - 1, 1)
-        r = int(NAVY_TOP[0] * (1 - t) + NAVY_BOT[0] * t)
-        g = int(NAVY_TOP[1] * (1 - t) + NAVY_BOT[1] * t)
-        b = int(NAVY_TOP[2] * (1 - t) + NAVY_BOT[2] * t)
-        draw.line([(0, y), (width, y)], fill=(r, g, b, 255))
+    # کادر سه‌لایه مشکی رسمی
+    draw.rectangle([(P(22), P(22)), (width - P(22), height - P(22))], outline=BLACK, width=max(2, P(4)))
+    draw.rectangle([(P(32), P(32)), (width - P(32), height - P(32))], outline=CHARCOAL, width=max(1, P(1.5)))
+    draw.rectangle([(P(38), P(38)), (width - P(38), height - P(38))], outline=SLATE, width=max(1, P(1)))
 
-    vignette = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    vdraw = ImageDraw.Draw(vignette)
-    for i in range(90):
-        alpha = int(90 * (i / 90) ** 2)
-        vdraw.rectangle([(i, i), (width - 1 - i, height - 1 - i)], outline=(0, 0, 0, alpha))
-    img = Image.alpha_composite(img, vignette)
-    draw = ImageDraw.Draw(img)
+    # تزئینات گوشه‌ها با رنگ مشکی
+    arm = P(34)
 
-    # Outer frames.
-    draw.rectangle([(22, 22), (width - 22, height - 22)], outline=GOLD, width=4)
-    draw.rectangle([(34, 34), (width - 34, height - 34)], outline=GOLD_DIM, width=1)
+    def corner(cx: int, cy: int, dx: int, dy: int):
+        draw.line([(cx, cy + dy * arm), (cx, cy), (cx + dx * arm, cy)], fill=BLACK, width=max(2, P(2.5)))
+        dot_x, dot_y = cx + dx * P(9), cy + dy * P(9)
+        r = max(2, P(3.5))
+        draw.ellipse([(dot_x - r, dot_y - r), (dot_x + r, dot_y + r)], fill=BLACK, outline=CHARCOAL, width=max(1, P(1)))
 
-    # Corner flourishes — kept short so metadata can sit safely inward of them.
-    arm = 36
-
-    def corner(cx, cy, dx, dy):
-        draw.line([(cx, cy + dy * arm), (cx, cy), (cx + dx * arm, cy)], fill=GOLD, width=3)
-        draw.ellipse(
-            [(cx + dx * 7 - 4, cy + dy * 7 - 4), (cx + dx * 7 + 4, cy + dy * 7 + 4)],
-            outline=GOLD,
-            width=2,
-        )
-
-    corner(48, 48, 1, 1)
-    corner(width - 48, 48, -1, 1)
-    corner(48, height - 48, 1, -1)
-    corner(width - 48, height - 48, -1, -1)
+    inset = P(48)
+    corner(inset, inset, 1, 1)
+    corner(width - inset, inset, -1, 1)
+    corner(inset, height - inset, 1, -1)
+    corner(width - inset, height - inset, -1, -1)
     return img
 
 
 def draw_certificate_canvas(data: CertificateRenderData):
-    """Render a prestigious Iranian certificate PNG.
-
-    Typography: IranNastaliq for بسمه تعالی + body; Vazirmatn for metadata/signers.
-    Renders at 2× then downscales for crisp Nastaliq strokes.
-    """
+    """Render a white-background Iranian certificate PNG with Vazirmatn typography and metallic gold border."""
     SCALE = 2
     OUT_W, OUT_H = 1200, 800
     CANVAS_W, CANVAS_H = OUT_W * SCALE, OUT_H * SCALE
@@ -988,73 +999,73 @@ def draw_certificate_canvas(data: CertificateRenderData):
     def S(v: float) -> int:
         return int(round(v * SCALE))
 
-    GOLD = "#E8C872"
-    CREAM = "#FFF8E7"
-    MUTED_GOLD = "#C9A96A"
+    INK_DARK = "#111827"
+    INK_NAVY = "#1A2E44"
+    INK_BODY = "#1F2937"
+    INK_MUTED = "#4B5563"
+    GOLD_ACCENT = "#111827"
+    GOLD_LINE = (17, 24, 39, 180)
 
-    # Wide reading column — fewer wraps, larger readable Nastaliq.
-    BODY_LEFT, BODY_RIGHT = S(78), S(1122)
+    BODY_LEFT, BODY_RIGHT = S(105), S(1095)
     BODY_MAX_WIDTH = BODY_RIGHT - BODY_LEFT
-    # Leave a slim band above the signature for panel bottom padding.
-    SIGNER_ZONE_TOP = S(568)
-    SIGNER_ZONE_BOTTOM = S(780)
-    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(12)
-    META_INSET = S(165)  # well clear of corner ornaments (~48+36)
+    SIGNER_ZONE_TOP = S(552)
+    SIGNER_ZONE_BOTTOM = S(752)
+    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(16)
+    META_INSET = S(104)
 
     custom = safe_load_image(data.background_url) if data.background_url else None
-    if custom is not None:
+    is_custom_bg = custom is not None
+    if is_custom_bg:
         img = custom.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS).convert("RGBA")
     else:
         img = _create_certificate_plate(CANVAS_W, CANVAS_H)
 
     draw = ImageDraw.Draw(img)
 
-    font_meta = _certificate_font("Medium", S(16))
-    font_bismillah = _certificate_font("Nastaliq", S(82))
-    font_sign_name = _certificate_font("Bold", S(22))
-    font_sign_title = _certificate_font("Medium", S(15))
+    font_meta = _certificate_font("Medium", S(15))
+    font_bismillah = _certificate_font("Bold", S(28))
+    font_sign_name = _certificate_font("Bold", S(18))
+    font_sign_title = _certificate_font("Medium", S(13))
 
-    # 1) Date + serial stacked top-LEFT, deep inside the corner flourish.
+    # 1) Date + serial top-LEFT, clear of corner ornaments.
     persian_serial = to_persian_digits(str(data.serial_number))
     persian_date = to_persian_digits(data.issued_on.strftime("%Y/%m/%d"))
     txt_date = f"تاریخ: {persian_date}"
     txt_serial = f"شماره سریال: {persian_serial}"
-    safe_draw_text(draw, (META_INSET, S(54)), txt_date, font_meta, GOLD, direction="rtl")
-    safe_draw_text(draw, (META_INSET, S(80)), txt_serial, font_meta, GOLD, direction="rtl")
+    safe_draw_text(draw, (META_INSET, S(54)), txt_date, font_meta, INK_MUTED, direction="rtl")
+    safe_draw_text(draw, (META_INSET, S(80)), txt_serial, font_meta, INK_MUTED, direction="rtl")
 
-    # 2) Optional logo — top-right, inward of the corner ornament.
+    # 2) Optional logo — top-RIGHT, inward of corner ornaments.
     if data.logo_url:
         logo_img = safe_load_image(data.logo_url)
         if logo_img:
             logo_size = S(72)
             logo_img = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
-            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(44)), logo_img)
+            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(46)), logo_img)
 
-    # 3) Split template lines; pull بسمه تعالی out as the header.
+    # 3) Split template lines; extract بسمه تعالی as the top header.
     raw_lines = data.full_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     bismillah_text = None
     first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
     if first_idx is not None and raw_lines[first_idx].replace(" ", "").replace("\u200c", "") == "بسمهتعالی":
         bismillah_text = raw_lines[first_idx].strip()
         raw_lines = raw_lines[first_idx + 1 :]
-    # Drop leading blank lines so the quote starts immediately under the header.
     while raw_lines and not raw_lines[0].strip():
         raw_lines.pop(0)
 
-    # Header sits ABOVE the inner panel so no border line cuts through the calligraphy.
     if bismillah_text:
-        # Higher placement — still clear of the outer double-frame.
-        bismillah_y = S(36)
-        draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, GOLD)
+        bismillah_y = S(58)
+        draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, INK_NAVY)
         bb = _rtl_bbox(draw, bismillah_text, font_bismillah, xy=(0, bismillah_y))
-        # anchor=lt: bb[3] is the true ink bottom.
-        ink_bottom = bb[3]
-        panel_top = ink_bottom + S(2)
+        divider_y = bb[3] + S(12)
+        draw.line(
+            [(CANVAS_W // 2 - S(75), divider_y), (CANVAS_W // 2 + S(75), divider_y)],
+            fill=GOLD_LINE,
+            width=max(1, S(1.5)),
+        )
+        body_top = divider_y + S(18)
     else:
-        panel_top = S(100)
-
-    # Quote starts at the absolute top inside edge of the glass panel.
-    body_top = panel_top
+        body_top = S(105)
 
     def _classify(line: str):
         stripped = line.strip()
@@ -1064,46 +1075,38 @@ def draw_certificate_canvas(data: CertificateRenderData):
             return "title"
         if "جناب آقای" in stripped or "سرکار خانم" in stripped:
             return "name"
-        if stripped.startswith("«") or stripped.endswith("»"):
-            return "quote"
-        if stripped.startswith("سید مجتبی"):
+        if "سید مجتبی" in stripped:
             return "attribution"
-        if stripped.startswith("بدین‌وسیله") or stripped.startswith("بدين‌وسيله"):
+        if stripped.startswith("بدین") or stripped.startswith("بدين"):
             return "closing"
-        return "body"
+        return "quote"
 
-    def _layout_body(body_size: int, closing_extra: int):
-        # body_size / closing_extra are in *output* points; scale for the 2× canvas.
+    def _layout_body(body_size: int):
         bs = S(body_size)
         fonts = {
-            "body": _certificate_font("Nastaliq", bs),
-            # Keep the quote slightly smaller so the closing paragraph can dominate.
-            "quote": _certificate_font("Nastaliq", bs),
-            "title": _certificate_font("Nastaliq", bs + S(6)),
-            "name": _certificate_font("Nastaliq", bs + S(6)),
-            "attribution": _certificate_font("Nastaliq", max(S(18), bs - S(2))),
-            # Closing certification paragraph — maximized for presence/readability.
-            "closing": _certificate_font("Nastaliq", bs + S(closing_extra)),
+            "quote": _certificate_font("Regular", bs),
+            "attribution": _certificate_font("Bold", max(S(13), bs - S(2))),
+            "title": _certificate_font("Bold", bs + S(9)),
+            "name": _certificate_font("Bold", bs + S(2)),
+            "closing": _certificate_font("Medium", bs + S(1)),
         }
         fills = {
-            "body": CREAM,
-            "quote": CREAM,
-            "title": GOLD,
-            "name": GOLD,
-            "attribution": MUTED_GOLD,
-            "closing": CREAM,
+            "quote": INK_BODY,
+            "attribution": GOLD_ACCENT,
+            "title": INK_NAVY,
+            "name": INK_DARK,
+            "closing": INK_DARK,
         }
-        heights = {
-            k: _line_height(
-                draw,
-                f,
-                padding=S(
-                    6 if k == "closing" else (1 if k in ("quote", "attribution") else (3 if k != "title" else 6))
-                ),
-            )
-            for k, f in fonts.items()
+        paddings = {
+            "quote": S(11),
+            "attribution": S(10),
+            "title": S(16),
+            "name": S(12),
+            "closing": S(14),
         }
-        space_h = max(S(3), int(heights["body"] * 0.14))
+        heights = {k: _line_height(draw, f, padding=paddings[k]) for k, f in fonts.items()}
+        space_h = max(S(8), int(heights["quote"] * 0.42))
+
         layout, total_h = [], 0
         for ln in raw_lines:
             kind = _classify(ln)
@@ -1112,92 +1115,50 @@ def draw_certificate_canvas(data: CertificateRenderData):
                 layout.append(("space", None, None, None, space_h))
                 continue
             font, fill, line_h = fonts[kind], fills[kind], heights[kind]
-            # Quotes/closing use nearly full width.
-            width = BODY_MAX_WIDTH - (S(2) if kind in ("quote", "closing") else S(12))
+            width = BODY_MAX_WIDTH - (S(16) if kind == "quote" else S(4))
             for piece in _wrap_line_to_width(draw, ln.strip(), font, width):
                 total_h += line_h
                 layout.append(("line", piece, font, fill, line_h))
         return layout, total_h
 
     available_h = BODY_BOTTOM_LIMIT - body_top
-    # Pass 1: largest base size that still fits with a strong closing boost.
-    size = 38
-    closing_extra = 20
+    size = 21
     layout, total_h = [], 10**9
-    while size >= 18:
-        layout, total_h = _layout_body(size, closing_extra)
+    while size >= 13:
+        layout, total_h = _layout_body(size)
         if total_h <= available_h:
             break
         size -= 1
-    # Pass 2: with that base size, push the closing paragraph as large as possible.
-    if total_h <= available_h:
-        best_layout, best_h = layout, total_h
-        extra = closing_extra + 1
-        while extra <= 36:
-            cand, cand_h = _layout_body(size, extra)
-            if cand_h > available_h:
-                break
-            best_layout, best_h, closing_extra = cand, cand_h, extra
-            extra += 1
-        layout, total_h = best_layout, best_h
-    if total_h > available_h:
-        while layout and layout[-1][0] == "space" and total_h > available_h:
-            total_h -= layout[-1][4]
-            layout.pop()
 
-    # Measure final text bottom (ink) before painting the panel.
-    y_probe = body_top
-    text_bottom = body_top
-    drawn_layout = []
-    for kind, text, font, fill, step in layout:
-        if kind == "space":
-            y_probe += step
-            drawn_layout.append((kind, text, font, fill, step))
-            continue
-        if y_probe + step > BODY_BOTTOM_LIMIT + S(8):
-            break
-        if text and font is not None:
-            bb = _rtl_bbox(draw, text, font, xy=(0, y_probe))
-            text_bottom = max(text_bottom, bb[3])
-        drawn_layout.append((kind, text, font, fill, step))
-        y_probe += step
-    layout = drawn_layout
+    while layout and layout[-1][0] == "space":
+        total_h -= layout[-1][4]
+        layout.pop()
 
-    # Glass panel wraps all body ink and stretches down to the signer band
-    # so the closing paragraph stays fully framed with bottom padding.
-    panel_bottom = min(max(text_bottom + S(16), BODY_BOTTOM_LIMIT + S(6)), SIGNER_ZONE_TOP - S(2))
-    panel_layer = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    ImageDraw.Draw(panel_layer).rounded_rectangle(
-        [(S(78), panel_top), (CANVAS_W - S(78), panel_bottom)],
-        radius=S(26),
-        fill=(255, 248, 231, 52),
-        outline=(232, 200, 114, 110),
-        width=max(1, S(1)),
-    )
-    img = Image.alpha_composite(img, panel_layer)
-    draw = ImageDraw.Draw(img)
-
-    # Paint body flush to the top of the glass panel.
-    y = body_top
-    for kind, text, font, fill, step in layout:
+    # Vertically center body text cleanly in the body band.
+    y = body_top + max(0, (available_h - total_h) // 2)
+    for kind, text_line, font, fill, step in layout:
         if kind == "space":
             y += step
             continue
-        if y + step > BODY_BOTTOM_LIMIT + S(8):
+        if y + step > BODY_BOTTOM_LIMIT + S(6):
             break
-        draw_centered_rtl_text(draw, CANVAS_W // 2, y, text, font, fill)
+        draw_centered_rtl_text(draw, CANVAS_W // 2, y, text_line, font, fill)
         y += step
 
-    # 4) Signer band — larger signature art, still below the panel.
+    # 4) Signer band — crisp signatures (auto-darkened on white if faint) with zero text overlap.
     active_signers = list(data.signers)[:3]
     if len(active_signers) == 1:
         anchors = [CANVAS_W // 2]
     elif len(active_signers) == 2:
-        anchors = [S(380), S(820)]
+        anchors = [S(360), S(840)]
     elif len(active_signers) == 3:
-        anchors = [S(250), S(600), S(950)]
+        anchors = [S(260), S(600), S(940)]
     else:
         anchors = []
+
+    sig_box_max_w = S(360) if len(active_signers) <= 2 else S(240)
+    sig_slot_h = S(112)
+    text_start_y = SIGNER_ZONE_TOP + sig_slot_h + S(8)
 
     for idx, signer in enumerate(active_signers):
         if idx >= len(anchors):
@@ -1207,43 +1168,35 @@ def draw_certificate_canvas(data: CertificateRenderData):
         name = (signer.name or "").strip()
         name_h = _line_height(draw, font_sign_name, padding=S(6)) if name else 0
         title_line_h = _line_height(draw, font_sign_title, padding=S(4))
-        title_h = len(title_lines) * title_line_h
-        zone_h = SIGNER_ZONE_BOTTOM - SIGNER_ZONE_TOP
 
-        # Signature is a sparse stroke art — render large so it reads clearly.
-        sig_h = S(140)
-        if signer.sign_url:
-            sig_h = max(S(110), min(S(155), zone_h - name_h - title_h - S(12)))
-
-        y_cursor = SIGNER_ZONE_TOP
         if signer.sign_url:
             sig_img = safe_load_image(signer.sign_url)
             if sig_img:
+                if not is_custom_bg:
+                    sig_img = _prepare_signature_for_light_bg(sig_img)
                 aspect = (sig_img.width / sig_img.height) if sig_img.height else 1.0
-                new_w = min(S(340), max(S(160), int(sig_h * aspect)))
-                sig_h = max(S(100), int(new_w / aspect)) if aspect else sig_h
-                if y_cursor + sig_h + name_h + title_h > SIGNER_ZONE_BOTTOM:
-                    overflow = (y_cursor + sig_h + name_h + title_h) - SIGNER_ZONE_BOTTOM
-                    sig_h = max(S(90), sig_h - overflow)
-                    new_w = max(S(140), int(sig_h * aspect)) if aspect else new_w
-                sig_img = sig_img.resize((new_w, sig_h), Image.Resampling.LANCZOS)
-                # Boost sparse gold strokes: paste twice with a 1px offset for visual weight.
-                img.paste(sig_img, (anchor - new_w // 2, y_cursor), sig_img if sig_img.mode == "RGBA" else None)
-                img.paste(sig_img, (anchor - new_w // 2 + S(1), y_cursor + S(1)), sig_img if sig_img.mode == "RGBA" else None)
-                y_cursor += sig_h + S(6)
+                new_h = sig_slot_h
+                new_w = int(round(new_h * aspect))
+                if new_w > sig_box_max_w:
+                    new_w = sig_box_max_w
+                    new_h = max(S(28), int(round(new_w / aspect))) if aspect else sig_slot_h
+                sig_img = sig_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                # Bottom-align inside the signature slot so multiple signatures share a clean baseline.
+                sig_y = SIGNER_ZONE_TOP + (sig_slot_h - new_h)
+                img.paste(sig_img, (anchor - new_w // 2, sig_y), sig_img if sig_img.mode == "RGBA" else None)
 
+        y_cursor = text_start_y
         remaining = SIGNER_ZONE_BOTTOM - y_cursor
         while title_lines and (name_h + len(title_lines) * title_line_h) > remaining:
             title_lines.pop()
 
         if name:
-            draw_centered_rtl_text(draw, anchor, y_cursor, name, font_sign_name, GOLD)
+            draw_centered_rtl_text(draw, anchor, y_cursor, name, font_sign_name, INK_NAVY)
             y_cursor += name_h
         for title_line in title_lines:
-            draw_centered_rtl_text(draw, anchor, y_cursor, title_line, font_sign_title, MUTED_GOLD)
+            draw_centered_rtl_text(draw, anchor, y_cursor, title_line, font_sign_title, INK_MUTED)
             y_cursor += title_line_h
 
-    # Downscale 2× → output for sharp antialiased Nastaliq.
     img = img.convert("RGB").resize((OUT_W, OUT_H), Image.Resampling.LANCZOS)
     img_byte_arr = io.BytesIO()
     img.save(img_byte_arr, format="PNG", optimize=True)
@@ -2888,18 +2841,24 @@ def _require_certificate_purchase(db: Session, user: models.User, contest_id: in
         )
 
 
-CERTIFICATE_SERIAL_SEQ_DIGITS = 6
-CERTIFICATE_SERIAL_SEQ_MOD = 10 ** CERTIFICATE_SERIAL_SEQ_DIGITS
+CERTIFICATE_SERIAL_SUFFIX_MIN = 100000
+CERTIFICATE_SERIAL_SUFFIX_SPAN = 900000  # 100000..999999
+CERTIFICATE_SERIAL_MULT = 274517         # coprime with 900000 → full bijection
+CERTIFICATE_SERIAL_OFFSET = 373823
+CERTIFICATE_SERIAL_CONTEST_SALT = 19489
 
 
 def _certificate_serial(issued_at_utc: datetime, contest_id: int, seq: int) -> int:
-    # Fixed-width year and sequence keep the variable-width contest id unambiguous.
     year = _jalali_date_from_utc(issued_at_utc).year
-    return int(f"{year}{contest_id:04d}{seq:0{CERTIFICATE_SERIAL_SEQ_DIGITS}d}")
+    scrambled = CERTIFICATE_SERIAL_SUFFIX_MIN + (
+        (seq * CERTIFICATE_SERIAL_MULT + CERTIFICATE_SERIAL_OFFSET + contest_id * CERTIFICATE_SERIAL_CONTEST_SALT)
+        % CERTIFICATE_SERIAL_SUFFIX_SPAN
+    )
+    return int(f"{year}{contest_id}{scrambled:06d}")
 
 
 def _issue_certificate(db: Session, user_id, cert: models.Certificate, contest_id: int) -> models.CertificateUser:
-    """Return the user's issuance for this certificate, creating it (with the next per-contest serial) on first request."""
+    """Return the user's issuance for this certificate, creating it with a collision-free non-round serial."""
     def existing():
         return db.query(models.CertificateUser).filter(
             models.CertificateUser.user_id == user_id,
@@ -2920,19 +2879,32 @@ def _issue_certificate(db: Session, user_id, cert: models.Certificate, contest_i
         db.commit()
         return issuance
 
-    last_seq = (
-        db.query(func.max(models.CertificateUser.serial_number % CERTIFICATE_SERIAL_SEQ_MOD))
+    issued_count = (
+        db.query(func.count(models.CertificateUser.id))
         .join(models.Certificate, models.Certificate.id == models.CertificateUser.certificate_id)
         .filter(models.Certificate.contest_id == contest_id)
         .scalar()
     ) or 0
-    seq = last_seq + 1
-    if seq >= CERTIFICATE_SERIAL_SEQ_MOD:
-        raise RuntimeError(f"Certificate serial sequence exhausted for contest {contest_id}")
+    seq = int(issued_count) + 1
 
     issued_at = utc_now()
+    serial_number = None
+    for _ in range(CERTIFICATE_SERIAL_SUFFIX_SPAN):
+        candidate = _certificate_serial(issued_at, contest_id, seq)
+        taken = (
+            db.query(models.CertificateUser.id)
+            .filter(models.CertificateUser.serial_number == candidate)
+            .first()
+        )
+        if taken is None:
+            serial_number = candidate
+            break
+        seq += 1
+    if serial_number is None:
+        raise RuntimeError(f"Certificate serial space exhausted for contest {contest_id}")
+
     issuance = models.CertificateUser(
-        serial_number=_certificate_serial(issued_at, contest_id, seq),
+        serial_number=serial_number,
         certificate_id=cert.id,
         user_id=user_id,
         created_at=issued_at,
@@ -2943,7 +2915,6 @@ def _issue_certificate(db: Session, user_id, cert: models.Certificate, contest_i
     try:
         db.commit()
     except IntegrityError:
-        # Lost a race on unique (user, certificate) or serial — return the winner's row.
         db.rollback()
         issuance = existing()
         if issuance is None:

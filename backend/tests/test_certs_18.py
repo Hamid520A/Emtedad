@@ -1,7 +1,7 @@
-"""Idempotent bulk setup + issuance for contest 17 (مرحله هجدهم).
+"""Idempotent bulk setup + issuance for contest 8 (مرحله هجدهم).
 
-Safe to re-run: updates certificate template/signer in place and only inserts
-missing CertificateUser rows. Contest has no certificate_type DB column —
+Safe to re-run: updates certificate template and both signers in place and only
+inserts missing CertificateUser rows. Contest has no certificate_type DB column —
 activation is Certificate.is_active=1 (which drives has_certificate in profile).
 
 Uses the same PostgreSQL advisory lock as the live API
@@ -24,29 +24,56 @@ import jdatetime
 
 TARGET_CONTEST_ID = 8
 MIN_SCORE = 70
-# Empty = use the generated blank ornamental plate (do NOT point at a previously
-# rendered certificate PNG — those bake old text into the "background").
+# None = use the generated white + metallic gold ornamental plate.
 BACKGROUND_URL = None
-SIGN_URL = "/static/uploads/sign.png"
-SIGNER_NAME = "محمد مهدی مهدیار"
-SIGNER_TITLE = "موسسه فرهنگی هنری سپهر اندیشه تمدن\nکانون فرهنگی تبلیغی امتداد امام"
 
-CERTIFICATE_SERIAL_SEQ_DIGITS = 6
-CERTIFICATE_SERIAL_SEQ_MOD = 10 ** CERTIFICATE_SERIAL_SEQ_DIGITS
+SIGNERS = [
+    {
+        "name": "محمد مهدی مهدیار",
+        "title": "موسسه فرهنگی هنری سپهر اندیشه تمدن",
+        "sign_url": "/static/uploads/sign_mahdyar_stamped.png",
+    },
+    {
+        "name": "داود فراهانی",
+        "title": "کانون فرهنگی تبلیغی امتداد امام",
+        "sign_url": "/static/uploads/sign_farahani_stamped.png",
+    },
+]
+
+CERTIFICATE_SERIAL_SUFFIX_MIN = 100000
+CERTIFICATE_SERIAL_SUFFIX_SPAN = 900000  # 100000..999999
+CERTIFICATE_SERIAL_MULT = 274517         # coprime with 900000 → full bijection
+CERTIFICATE_SERIAL_OFFSET = 373823
+CERTIFICATE_SERIAL_CONTEST_SALT = 19489
 
 CERTIFICATE_CONTENT = (
-    "بسمه تعالی\n"
-    "«اکنون فرصت تازه‌ای برای معرفی عملی و تحقق بخشیدن به مکتب خمینی کبیر و خامنه‌ای عزیز - شهید به عنوان رهبران مظلوم اما مقتدر و البته پیروز انقلاب اسلامی - در سراسر جهان فراهم شده است. این نقش مهم بر عهده آحاد ملت، خصوصاً جوانان، نخبگان و اهالی فکر و اندیشه و هنر است تا بر اساس همین مکتب، با اعتماد به وعده‌های خداوند، در سایه توجهات سرورمان عجل‌الله‌تعالی‌فرجه‌الشریف و در مسیر اسلام ناب - یعنی خط نورانی ترسیم‌شده در دوران دویست‌وپنجاه‌ساله حضور صاحبان عصمت و ولایت کبری صلوات‌الله‌وسلامه‌علیهم‌اجمعین - آینده درخشان ایران عزیز را بسازند.»\n"
-    "سید مجتبی خامنه‌ای\n\n"
-    "گواهی پایان دوره علمی و معارفی\n"
+    "بسمه تعالی\n\n"
+    "اکنون فرصت تازه‌ای برای معرفی عملی و تحقق بخشیدن به مکتب خمینی کبیر و خامنه‌ای عزیز - شهید به عنوان رهبران مظلوم اما مقتدر و البته پیروز انقلاب اسلامی - در سراسر جهان فراهم شده است.\n\n"
+    "این نقش مهم بر عهده آحاد ملت، خصوصاً جوانان، نخبگان و اهالی فکر و اندیشه و هنر است.\n"
+    "امام سید مجتبی حسینی خامنه‌ای\n\n"
+    "گواهی پایان دوره علمی معارفی\n"
     "جناب آقای / سرکار خانم: {{name}} (کد ملی: {{national_id}})\n\n"
-    "بدین‌وسیله گواهی می‌شود جناب‌عالی با حضور فعال و مشارکت مؤثر در دوره معارفی «امتداد امام»، مرحله هجدهم با عنوان «امت مبعوث»، با موفقیت به پایان رسانده و با احراز شرایط علمی دوره با رتبه «{{rank}}»، شایستگی و اهتمام خود را در مسیر شناخت، تحلیل و تعمیق معارف و اندیشه‌های ولایت فقیه به اثبات رسانده‌اید."
+    "بدین‌وسیله گواهی می‌شود حضرت‌عالی با حضور فعال و مشارکت مؤثر، مرحله هجدهم دوره معارفی «امتداد امام» با عنوان «امت مبعوث» را با موفقیت به پایان رسانده و با احراز شرایط علمی دوره با رتبه «{{rank}}» شایستگی و اهتمام خود را در مسیر شناخت، تحلیل و تعمیق معارف و اندیشه‌های ولایت فقیه به اثبات رسانده‌اید."
 )
 
 
 def generate_serial_number(contest_id: int, sequence: int) -> int:
-    year = str(jdatetime.date.today().year)
-    return int(f"{year}{contest_id:04d}{sequence:0{CERTIFICATE_SERIAL_SEQ_DIGITS}d}")
+    year = jdatetime.date.today().year
+    scrambled = CERTIFICATE_SERIAL_SUFFIX_MIN + (
+        (sequence * CERTIFICATE_SERIAL_MULT + CERTIFICATE_SERIAL_OFFSET + contest_id * CERTIFICATE_SERIAL_CONTEST_SALT)
+        % CERTIFICATE_SERIAL_SUFFIX_SPAN
+    )
+    return int(f"{year}{contest_id}{scrambled:06d}")
+
+
+def _next_available_serial(contest_id: int, start_seq: int, used_serials: set) -> tuple[int, int]:
+    seq = start_seq
+    for _ in range(CERTIFICATE_SERIAL_SUFFIX_SPAN):
+        candidate = generate_serial_number(contest_id, seq)
+        if candidate not in used_serials:
+            return candidate, seq + 1
+        seq += 1
+    raise RuntimeError(f"Certificate serial space exhausted for contest {contest_id}")
 
 
 def setup_and_issue_certs():
@@ -107,28 +134,33 @@ def setup_and_issue_certs():
             level.is_active = 1
             db.flush()
 
-        # 3) Signer — Signer has no is_active column; soft-delete via deleted_at only.
-        signer = (
-            db.query(Signer)
-            .filter(Signer.sign_url == SIGN_URL, Signer.deleted_at.is_(None))
-            .order_by(Signer.id)
-            .first()
-        )
-        if not signer:
-            signer = Signer(name=SIGNER_NAME, title=SIGNER_TITLE, sign_url=SIGN_URL)
-            db.add(signer)
-            db.flush()
-        else:
-            signer.name = SIGNER_NAME
-            signer.title = SIGNER_TITLE
-            signer.sign_url = SIGN_URL
-            db.flush()
-
-        # Replace this certificate's signer links with exactly this one signer.
+        # 3) Upsert all configured signers and replace this certificate's signer links in order.
         db.query(CertificateSigners).filter(
             CertificateSigners.certificate_id == cert.id
         ).delete(synchronize_session=False)
-        db.add(CertificateSigners(certificate_id=cert.id, signer_id=signer.id))
+
+        for spec in SIGNERS:
+            signer = (
+                db.query(Signer)
+                .filter(Signer.sign_url == spec["sign_url"], Signer.deleted_at.is_(None))
+                .order_by(Signer.id)
+                .first()
+            )
+            if not signer:
+                signer = Signer(
+                    name=spec["name"],
+                    title=spec["title"],
+                    sign_url=spec["sign_url"],
+                )
+                db.add(signer)
+                db.flush()
+            else:
+                signer.name = spec["name"]
+                signer.title = spec["title"]
+                signer.sign_url = spec["sign_url"]
+                db.flush()
+
+            db.add(CertificateSigners(certificate_id=cert.id, signer_id=signer.id))
         db.flush()
 
         # Hold the same xact advisory lock the live API uses before allocating serials.
@@ -144,34 +176,39 @@ def setup_and_issue_certs():
             Subscription.deleted_at.is_(None),
         ).all()
 
-        existing = {
+        existing_users = {
             row.user_id
             for row in db.query(CertificateUser.user_id).filter(
                 CertificateUser.certificate_id == cert.id
             ).all()
         }
 
-        # Match live API: sequence is max across all certificates for this contest.
-        last_seq = (
-            db.query(func.max(CertificateUser.serial_number % CERTIFICATE_SERIAL_SEQ_MOD))
+        used_serials = {
+            row.serial_number
+            for row in db.query(CertificateUser.serial_number).all()
+            if row.serial_number is not None
+        }
+
+        issued_count = (
+            db.query(func.count(CertificateUser.id))
             .join(Certificate, Certificate.id == CertificateUser.certificate_id)
             .filter(Certificate.contest_id == TARGET_CONTEST_ID)
             .scalar()
         ) or 0
-        current_seq = int(last_seq) + 1
+        current_seq = int(issued_count) + 1
 
         for sub in eligible_subs:
-            if sub.user_id in existing:
+            if sub.user_id in existing_users:
                 continue
-            if current_seq >= CERTIFICATE_SERIAL_SEQ_MOD:
-                raise RuntimeError(
-                    f"Certificate serial sequence exhausted for contest {TARGET_CONTEST_ID}"
-                )
+
+            serial_number, current_seq = _next_available_serial(
+                TARGET_CONTEST_ID, current_seq, used_serials
+            )
             try:
                 with db.begin_nested():
                     db.add(
                         CertificateUser(
-                            serial_number=generate_serial_number(TARGET_CONTEST_ID, current_seq),
+                            serial_number=serial_number,
                             certificate_id=cert.id,
                             user_id=sub.user_id,
                             is_viewed=0,
@@ -180,24 +217,18 @@ def setup_and_issue_certs():
                     )
                     db.flush()
             except IntegrityError:
-                # Another issuer (API) won unique (user, certificate) or serial — skip & resync seq.
-                existing.add(sub.user_id)
-                last_seq = (
-                    db.query(func.max(CertificateUser.serial_number % CERTIFICATE_SERIAL_SEQ_MOD))
-                    .join(Certificate, Certificate.id == CertificateUser.certificate_id)
-                    .filter(Certificate.contest_id == TARGET_CONTEST_ID)
-                    .scalar()
-                ) or 0
-                current_seq = int(last_seq) + 1
+                existing_users.add(sub.user_id)
+                used_serials.add(serial_number)
                 skipped_race += 1
                 continue
-            existing.add(sub.user_id)
-            current_seq += 1
+
+            existing_users.add(sub.user_id)
+            used_serials.add(serial_number)
             success_count += 1
 
         db.commit()
         print(
-            f"Success! Contest {TARGET_CONTEST_ID}: template/signer synced; "
+            f"Success! Contest {TARGET_CONTEST_ID}: template & {len(SIGNERS)} signer(s) synced; "
             f"issued {success_count} new certificate(s)"
             + (f", skipped {skipped_race} race(s)" if skipped_race else "")
             + f". Eligible total={len(eligible_subs)}, "

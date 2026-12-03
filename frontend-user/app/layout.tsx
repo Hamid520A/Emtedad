@@ -1,11 +1,21 @@
 // frontend-user/app/layout.tsx
-import { Noto_Sans_Arabic } from 'next/font/google';
+import localFont from 'next/font/local';
 import { ThemeProvider } from './providers';
 import './globals.css';
 
-const notoSansArabic = Noto_Sans_Arabic({
-  subsets: ['arabic'],
-  weight: ['400', '500', '700', '900'],
+const vazirmatn = localFont({
+  src: [
+    {
+      path: './fonts/Vazirmatn-Medium.ttf',
+      weight: '100 500',
+      style: 'normal',
+    },
+    {
+      path: './fonts/Vazirmatn-Bold.ttf',
+      weight: '600 900',
+      style: 'normal',
+    },
+  ],
   variable: '--font-noto-sans-arabic',
   display: 'swap',
 });
@@ -21,7 +31,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="fa" dir="rtl" suppressHydrationWarning className={notoSansArabic.variable}>
+    <html lang="fa" dir="rtl" suppressHydrationWarning className={vazirmatn.variable}>
       <head>
         {/* اسکریپت مینی‌اپ ایتا و تلگرام جهت پشتیبانی از باز کردن لینک‌ها و فایل‌ها در مرورگر نیتیو گوشی */}
         <script src="https://telegram.org/js/telegram-web-app.js" async></script>
@@ -51,7 +61,7 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body className={`${notoSansArabic.className} font-sans antialiased`}>
+      <body className={`${vazirmatn.className} font-sans antialiased`}>
         <ThemeProvider>
           {children}
         </ThemeProvider>
