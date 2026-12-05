@@ -11,7 +11,7 @@ from sqlalchemy import func, text, desc, asc, insert, case, update, extract, or_
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Dict, Any
 from . import schemas, models, auth, database
-import asyncio, shutil, os, random, redis, json, io, requests, traceback, uuid, re, logging, contextvars, jdatetime, ipaddress, secrets, mimetypes
+import asyncio, shutil, os, random, redis, json, io, requests, traceback, uuid, re, logging, contextvars, jdatetime, ipaddress, secrets, mimetypes, hashlib, qrcode
 from fastapi.concurrency import run_in_threadpool
 from app.services.sms_service import sms_service
 from app.services.wallet_code import generate_unique_wallet_code
@@ -862,6 +862,20 @@ class CertificateSignerData:
     title: str
     sign_url: Optional[str]
 
+CERTIFICATE_VERIFY_BASE_URL = (
+    os.getenv("CERTIFICATE_VERIFY_BASE_URL") or ALLOWED_ORIGINS[0]
+).rstrip("/")
+
+
+def _certificate_verify_code(user_id, serial_number: int) -> str:
+    """کد ۱۲ کاراکتری یکتا و غیرقابل حدس برگرفته از UUID کاربر و شماره سریال گواهی"""
+    raw = f"{str(user_id).lower()}:{int(serial_number)}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _certificate_verify_url(user_id, serial_number: int) -> str:
+    code = _certificate_verify_code(user_id, serial_number)
+    return f"{CERTIFICATE_VERIFY_BASE_URL}/verify/{serial_number}?k={code}"
 
 @dataclass(frozen=True)
 class CertificateRenderData:
@@ -872,6 +886,7 @@ class CertificateRenderData:
     background_url: Optional[str]
     logo_url: Optional[str]
     signers: tuple
+    verify_url: Optional[str] = None
 
 
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))  # Iran has had no DST since 2022
@@ -926,6 +941,7 @@ def _build_certificate_render_data(
             CertificateSignerData(name=s.name or "", title=s.title or "", sign_url=s.sign_url)
             for s in _certificate_signers(cert)
         ),
+        verify_url=_certificate_verify_url(user.id, issuance.serial_number),
     )
 
 def _prepare_signature_for_light_bg(sig_img: Image.Image) -> Image.Image:
@@ -954,16 +970,92 @@ def _prepare_signature_for_light_bg(sig_img: Image.Image) -> Image.Image:
     return out
 
 
+def _draw_iran_emblem(size: int, color) -> Image.Image:
+    """Crisp supersampled vector emblem of Iran for the center of the flag's white band."""
+    hi = max(128, size * 4)
+    im = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    cx = hi / 2.0
+    cy = hi * 0.54
+    r = hi * 0.36
+    sw = max(2, int(round(hi * 0.055)))
+
+    def crescent(rx_off, ry_off, rx, ry, start_deg, end_deg, width_px):
+        box = [cx + rx_off - rx, cy + ry_off - ry, cx + rx_off + rx, cy + ry_off + ry]
+        d.arc(box, start=start_deg, end=end_deg, fill=color, width=width_px)
+
+    # هلال‌های بیرونی و درونی چپ و راست
+    crescent(-r * 0.12, -r * 0.02, r * 0.96, r * 0.92, 118, 252, sw)
+    crescent(r * 0.12, -r * 0.02, r * 0.96, r * 0.92, 288, 62, sw)
+    crescent(-r * 0.02, -r * 0.04, r * 0.62, r * 0.78, 112, 250, sw)
+    crescent(r * 0.02, -r * 0.04, r * 0.62, r * 0.78, 290, 68, sw)
+
+    # تیغه میانی
+    stem_top = cy - r * 0.92
+    stem_bot = cy + r * 0.94
+    half_w = max(1.5, sw * 0.48)
+    d.polygon(
+        [
+            (cx, stem_top),
+            (cx + half_w, stem_top + r * 0.22),
+            (cx + half_w, stem_bot - r * 0.14),
+            (cx, stem_bot),
+            (cx - half_w, stem_bot - r * 0.14),
+            (cx - half_w, stem_top + r * 0.22),
+        ],
+        fill=color,
+    )
+
+    # تشدید بالای تیغه میانی
+    ty = stem_top - r * 0.16
+    tw = r * 0.24
+    th = r * 0.20
+    t_sw = max(2, int(round(sw * 0.72)))
+    d.arc([cx - tw * 1.45, ty - th, cx - tw * 0.05, ty + th], start=15, end=170, fill=color, width=t_sw)
+    d.arc([cx + tw * 0.05, ty - th, cx + tw * 1.45, ty + th], start=10, end=165, fill=color, width=t_sw)
+
+    return im.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _draw_iran_corner_flag(img: Image.Image) -> Image.Image:
+    """Place the high-res diagonal Iranian corner flag cleanly BEHIND the certificate frame."""
+    width, height = img.size
+    s = width / 1200.0
+    def P(v: float) -> int:
+        return int(round(v * s))
+
+    flag_path = STATIC_ROOT / "uploads" / "iran_flag_corner.png"
+    if not flag_path.is_file():
+        return img
+
+    with Image.open(flag_path) as raw_flag:
+        flag_img = raw_flag.convert("RGBA")
+
+    # اندازه کوچکتر و متناسب گوشه بالا-چپ (با تغییر 235 می‌توانید ریزتر یا درشت‌ترش کنید)
+    target_w = P(235)
+    target_h = max(1, int(round(flag_img.height * (target_w / max(1, flag_img.width)))))
+    flag_img = flag_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    overlay.paste(flag_img, (P(34), P(34)), flag_img)
+
+    # برش به محدوده داخل قاب تا هیچ بخشی بیرون کادر نزند
+    clip_in = P(44)
+    clipped = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    inner_box = (clip_in, clip_in, width - clip_in, height - clip_in)
+    clipped.paste(overlay.crop(inner_box), (clip_in, clip_in))
+    return Image.alpha_composite(img, clipped)
+
+
 @lru_cache(maxsize=2)
 def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
-    """Prestigious Iranian turquoise-gold-ivory certificate plate with geometric Tazhib motifs."""
+    """Prestigious Iranian turquoise-gold-ivory certificate plate with top-left Iran flag behind frame."""
     import math
 
     s = width / 1200.0
     def P(v: float) -> int:
         return int(round(v * s))
 
-    # پالت رنگی رسمی ایرانی: فیروزه‌ای عمیق، سرمه‌ای سلطنتی، طلایی آنتیک و زمینه کرم-عاجی گرم
     TEAL_DEEP = (13, 68, 84, 255)        # #0D4454
     TEAL_MID = (20, 92, 110, 255)        # #145C6E
     NAVY_ACCENT = (17, 45, 72, 255)      # #112D48
@@ -973,7 +1065,7 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
     IVORY_CENTER = (255, 253, 246, 255)  # #FFFDF6
     CREAM_EDGE = (238, 225, 198, 255)    # #EEE1C6
 
-    # ۱) پس‌زمینه کرم-عاجی با هاله گرم به سمت حاشیه‌ها
+    # ۱) پس‌زمینه کرم-عاجی با هاله گرم
     grad = Image.radial_gradient("L").resize((width, height), Image.Resampling.BILINEAR)
     grad = grad.point(lambda v: int(255 * ((v / 255.0) ** 1.35)))
     img = Image.composite(
@@ -982,7 +1074,7 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
         grad,
     )
 
-    # ۲) لایه نقش‌مایه ظریف هندسی (گره‌چینی لوزی + شمسه مرکزی محو)
+    # ۲) نقش‌مایه هندسی ظریف + شمسه مرکزی محو
     pattern = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     pdraw = ImageDraw.Draw(pattern)
 
@@ -995,18 +1087,12 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
     for gx in range(inner_x0 - step, inner_x1 + step, step):
         for gy in range(inner_y0 - step, inner_y1 + step, step):
             half = step // 2
-            pts = [
-                (gx, gy - half),
-                (gx + half, gy),
-                (gx, gy + half),
-                (gx - half, gy),
-            ]
+            pts = [(gx, gy - half), (gx + half, gy), (gx, gy + half), (gx - half, gy)]
             pdraw.polygon(pts, outline=lattice_gold)
             r_dot = max(1, P(1.6))
             pdraw.ellipse([(gx - r_dot, gy - r_dot), (gx + r_dot, gy + r_dot)], fill=lattice_dot)
 
-    # شمسه ۱۶ پر ایرانی در مرکز پس‌زمینه
-    cx, cy = width // 2, int(height * 0.49)
+    cx, cy = width // 2, int(height * 0.52)
     shamseh_gold_fill = (196, 152, 54, 14)
     shamseh_gold_line = (182, 138, 44, 34)
     shamseh_teal_line = (13, 68, 84, 24)
@@ -1032,7 +1118,6 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
     pdraw.polygon(_star_polygon(8, P(162), P(96), 0.0), outline=shamseh_gold_line)
     pdraw.polygon(_star_polygon(8, P(162), P(96), math.pi / 8), outline=shamseh_teal_line)
 
-    # گلبرگ‌های ریز پیرامون حلقه بیرونی شمسه
     for i in range(32):
         ang = 2 * math.pi * i / 32
         px = cx + P(250) * math.cos(ang)
@@ -1041,27 +1126,25 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
         pdraw.ellipse([(px - pr, py - pr), (px + pr, py + pr)], fill=shamseh_gold_line)
 
     img = Image.alpha_composite(img, pattern)
+
+    # ۳) پرچم ایران BEFORE کشیدن کادر رندر می‌شود تا کاملاً پشت کادر بنشیند
+    img = _draw_iran_corner_flag(img)
     draw = ImageDraw.Draw(img)
 
-    # ۳) قاب رنگی فیروزه‌ای-سرمه‌ای و طلایی دور گواهی
+    # ۴) قاب رنگی فیروزه‌ای و طلایی دور گواهی (روی لبه‌های پرچم می‌نشیند)
     band_out = P(18)
     band_in = P(44)
     band_mid = (band_out + band_in) // 2
 
-    # خط طلایی بیرونی
     draw.rectangle([(P(12), P(12)), (width - P(12), height - P(12))], outline=GOLD_RICH, width=max(2, P(2)))
-
-    # نوار عریض فیروزه‌ای تیره
     draw.rectangle([(band_out, band_out), (width - band_out, band_in)], fill=TEAL_DEEP)
     draw.rectangle([(band_out, height - band_in), (width - band_out, height - band_out)], fill=TEAL_DEEP)
     draw.rectangle([(band_out, band_out), (band_in, height - band_out)], fill=TEAL_DEEP)
     draw.rectangle([(width - band_in, band_out), (width - band_out, height - band_out)], fill=TEAL_DEEP)
 
-    # کادرهای طلایی لبه بیرونی و درونی نوار فیروزه‌ای
     draw.rectangle([(band_out, band_out), (width - band_out, height - band_out)], outline=GOLD_BRIGHT, width=max(2, P(2.5)))
     draw.rectangle([(band_in, band_in), (width - band_in, height - band_in)], outline=GOLD_BRIGHT, width=max(2, P(2.5)))
 
-    # زنجیره هندسی طلایی داخل نوار فیروزه‌ای
     tile_step = P(26)
     d_r = P(5.5)
 
@@ -1081,13 +1164,11 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
         _draw_band_diamond(band_mid, ty)
         _draw_band_diamond(width - band_mid, ty)
 
-    # دو خط قاب ظریف داخلی (طلایی و فیروزه‌ای)
     draw.rectangle([(P(50), P(50)), (width - P(50), height - P(50))], outline=GOLD_RICH, width=max(2, P(2)))
     draw.rectangle([(P(56), P(56)), (width - P(56), height - P(56))], outline=TEAL_MID, width=max(1, P(1.2)))
 
-    # ۴) لچک‌های تزئینی چهارگوشه (فیروزه‌ای و طلایی)
+    # ۵) لچک‌های تزئینی سه‌گوشه (گوشه بالا-چپ مخصوص پرچم است)
     def _draw_lachaak(cx0: int, cy0: int, sx: int, sy: int):
-        # مثلث پله‌دار اصلی گوشه
         outer_poly = [
             (cx0, cy0),
             (cx0 + sx * P(58), cy0),
@@ -1106,7 +1187,6 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
         ]
         draw.polygon(inner_poly, fill=NAVY_ACCENT, outline=GOLD_BRIGHT)
 
-        # ستاره طلایی گوشه
         gx, gy = cx0 + sx * P(15), cy0 + sy * P(15)
         sr = P(5.5)
         draw.polygon(
@@ -1114,30 +1194,122 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
             fill=GOLD_BRIGHT,
             outline=GOLD_DEEP,
         )
-        # امتداد ظریف طلایی کنار لچک
-        draw.line(
-            [(cx0 + sx * P(58), cy0 + sy * P(6)), (cx0 + sx * P(78), cy0 + sy * P(6))],
-            fill=GOLD_RICH,
-            width=max(1, P(1.5)),
-        )
-        draw.line(
-            [(cx0 + sx * P(6), cy0 + sy * P(58)), (cx0 + sx * P(6), cy0 + sy * P(78))],
-            fill=GOLD_RICH,
-            width=max(1, P(1.5)),
-        )
+        draw.line([(cx0 + sx * P(58), cy0 + sy * P(6)), (cx0 + sx * P(78), cy0 + sy * P(6))], fill=GOLD_RICH, width=max(1, P(1.5)))
+        draw.line([(cx0 + sx * P(6), cy0 + sy * P(58)), (cx0 + sx * P(6), cy0 + sy * P(78))], fill=GOLD_RICH, width=max(1, P(1.5)))
 
     inset = P(56)
-    _draw_lachaak(inset, inset, 1, 1)
     _draw_lachaak(width - inset, inset, -1, 1)
     _draw_lachaak(inset, height - inset, 1, -1)
     _draw_lachaak(width - inset, height - inset, -1, -1)
 
     return img
 
+def _wrap_rich_line_to_width(draw, line: str, normal_font, bold_font, max_width: int):
+    """Word-wrap one logical line with inline **bold** spans (safe across line breaks)."""
+    parts = line.split("**")
+    words = []
+    for idx, part in enumerate(parts):
+        is_bold = (idx % 2 == 1)
+        for w in part.split():
+            words.append((w, is_bold))
+    if not words:
+        return [[("", False)]]
 
-def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
-    return _cached_certificate_plate(width, height).copy()
+    def _merge_runs(word_list):
+        runs = []
+        for w, b in word_list:
+            if runs and runs[-1][1] == b:
+                runs[-1] = (runs[-1][0] + " " + w, b)
+            else:
+                runs.append((w, b))
+        return runs
 
+    space_w = _text_advance(draw, " ", normal_font)
+
+    def _runs_width(runs):
+        total = 0
+        for i, (txt, b) in enumerate(runs):
+            f = bold_font if b else normal_font
+            total += _text_advance(draw, txt, f)
+            if i < len(runs) - 1:
+                total += space_w
+        return total
+
+    wrapped_lines = []
+    current_words = [words[0]]
+    for tok in words[1:]:
+        cand = current_words + [tok]
+        if _runs_width(_merge_runs(cand)) <= max_width:
+            current_words = cand
+        else:
+            wrapped_lines.append(_merge_runs(current_words))
+            current_words = [tok]
+    wrapped_lines.append(_merge_runs(current_words))
+    return wrapped_lines
+
+
+def draw_centered_rtl_rich_text(draw, center_x: int, y: int, runs, normal_font, bold_font, fill, bold_fill=None):
+    """Draw a centered RTL line composed of [(text, is_bold), ...] runs."""
+    if not runs or (len(runs) == 1 and not runs[0][0]):
+        return 0
+    if len(runs) == 1:
+        txt, is_bold = runs[0]
+        return draw_centered_rtl_text(
+            draw,
+            center_x,
+            y,
+            txt,
+            bold_font if is_bold else normal_font,
+            (bold_fill or fill) if is_bold else fill,
+        )
+
+    space_w = _text_advance(draw, " ", normal_font)
+    measured = []
+    total_w = 0
+    for i, (txt, is_bold) in enumerate(runs):
+        f = bold_font if is_bold else normal_font
+        w = _text_advance(draw, txt, f)
+        measured.append((txt, f, (bold_fill or fill) if is_bold else fill, w))
+        total_w += w
+        if i < len(runs) - 1:
+            total_w += space_w
+
+    # در چیدمان راست‌به‌چپ، اولین تکه در سمت راست خط و تکه‌های بعدی به سمت چپ قرار می‌گیرند
+    cursor_x = center_x + (total_w // 2)
+    for i, (txt, f, col, w) in enumerate(measured):
+        cursor_x -= w
+        try:
+            draw.text((cursor_x, y), txt, font=f, fill=col, direction="rtl", language="fa", anchor="lt")
+        except Exception:
+            draw.text((cursor_x, y), txt, font=f, fill=col, anchor="lt")
+        if i < len(measured) - 1:
+            cursor_x -= space_w
+    return total_w
+
+def _make_certificate_qr(url: str, size: int) -> Image.Image:
+    """ساخت QR Code شارپ و هماهنگ با پالت فیروزه‌ای-طلایی گواهی"""
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=2,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="#0D4454", back_color="#FFFDF6").convert("RGBA")
+    # استفاده از NEAREST برای جلوگیری از تار شدن لبه‌های مربعی QR
+    qr_img = qr_img.resize((size, size), Image.Resampling.NEAREST)
+
+    frame_pad = max(3, int(round(size * 0.04)))
+    framed = Image.new("RGBA", (size + frame_pad * 2, size + frame_pad * 2), (255, 253, 246, 255))
+    framed.paste(qr_img, (frame_pad, frame_pad), qr_img)
+    fdraw = ImageDraw.Draw(framed)
+    fdraw.rectangle(
+        [(0, 0), (framed.width - 1, framed.height - 1)],
+        outline=(192, 147, 48, 220),
+        width=max(2, frame_pad // 2),
+    )
+    return framed
 
 def draw_certificate_canvas(data: CertificateRenderData):
     """Render an Iranian certificate PNG with Vazirmatn typography on the turquoise-gold parchment plate."""
@@ -1158,10 +1330,10 @@ def draw_certificate_canvas(data: CertificateRenderData):
 
     BODY_LEFT, BODY_RIGHT = S(115), S(1085)
     BODY_MAX_WIDTH = BODY_RIGHT - BODY_LEFT
-    SIGNER_ZONE_TOP = S(544)
-    SIGNER_ZONE_BOTTOM = S(734)
-    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(14)
-    META_INSET = S(132)
+    SIGNER_ZONE_TOP = S(564)
+    SIGNER_ZONE_BOTTOM = S(738)
+    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(10)
+    META_RIGHT_INSET = S(138)
 
     custom = safe_load_image(data.background_url) if data.background_url else None
     is_custom_bg = custom is not None
@@ -1173,27 +1345,28 @@ def draw_certificate_canvas(data: CertificateRenderData):
     draw = ImageDraw.Draw(img)
 
     font_meta = _certificate_font("Medium", S(14))
-    font_bismillah = _certificate_font("Bold", S(28))
+    font_bismillah = _certificate_font("Bold", S(17))  # کوچک‌تر و ظریف‌تر
     font_sign_name = _certificate_font("Bold", S(18))
     font_sign_title = _certificate_font("Medium", S(13))
 
-    # 1) Date + serial top-LEFT, cleanly inward of the top-left corner Lachaak.
+    # 1) تاریخ و شماره سریال در بالا-راست
+    meta_right_x = CANVAS_W - META_RIGHT_INSET
+    if data.logo_url:
+        logo_img = safe_load_image(data.logo_url)
+        if logo_img:
+            logo_size = S(68)
+            logo_img = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
+            img.paste(logo_img, (meta_right_x - logo_size, S(68)), logo_img)
+            meta_right_x -= logo_size + S(14)
+
     persian_serial = to_persian_digits(str(data.serial_number))
     persian_date = to_persian_digits(data.issued_on.strftime("%Y/%m/%d"))
     txt_date = f"تاریخ: {persian_date}"
     txt_serial = f"شماره سریال: {persian_serial}"
-    safe_draw_text(draw, (META_INSET, S(74)), txt_date, font_meta, INK_MUTED, direction="rtl")
-    safe_draw_text(draw, (META_INSET, S(98)), txt_serial, font_meta, INK_MUTED, direction="rtl")
+    _draw_right_rtl_text(draw, meta_right_x, S(76), txt_date, font_meta, INK_MUTED)
+    _draw_right_rtl_text(draw, meta_right_x, S(100), txt_serial, font_meta, INK_MUTED)
 
-    # 2) Optional logo — top-RIGHT, inward of the corner Lachaak.
-    if data.logo_url:
-        logo_img = safe_load_image(data.logo_url)
-        if logo_img:
-            logo_size = S(70)
-            logo_img = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
-            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(68)), logo_img)
-
-    # 3) Split template lines; extract بسمه تعالی as the top header.
+    # 2) استخراج بسمه تعالی — پایین‌تر از خط شماره سریال (y = 128)
     raw_lines = data.full_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     bismillah_text = None
     first_idx = next((i for i, ln in enumerate(raw_lines) if ln.strip()), None)
@@ -1204,25 +1377,25 @@ def draw_certificate_canvas(data: CertificateRenderData):
         raw_lines.pop(0)
 
     if bismillah_text:
-        bismillah_y = S(74)
+        bismillah_y = S(128)
         draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, INK_TEAL)
         bb = _rtl_bbox(draw, bismillah_text, font_bismillah, xy=(0, bismillah_y))
-        divider_y = bb[3] + S(12)
+        divider_y = bb[3] + S(8)
         cx_mid = CANVAS_W // 2
-        draw.line([(cx_mid - S(95), divider_y), (cx_mid - S(12), divider_y)], fill=GOLD_LINE, width=max(1, S(1.8)))
-        draw.line([(cx_mid + S(12), divider_y), (cx_mid + S(95), divider_y)], fill=GOLD_LINE, width=max(1, S(1.8)))
-        d = S(5.5)
+        draw.line([(cx_mid - S(64), divider_y), (cx_mid - S(8), divider_y)], fill=GOLD_LINE, width=max(1, S(1.4)))
+        draw.line([(cx_mid + S(8), divider_y), (cx_mid + S(64), divider_y)], fill=GOLD_LINE, width=max(1, S(1.4)))
+        d = S(3.8)
         draw.polygon(
             [(cx_mid, divider_y - d), (cx_mid + d, divider_y), (cx_mid, divider_y + d), (cx_mid - d, divider_y)],
             fill=GOLD_LINE,
             outline=TEAL_DOT,
         )
-        for ox in (-S(102), S(102)):
-            r_pt = S(2.5)
+        for ox in (-S(70), S(70)):
+            r_pt = S(2.0)
             draw.ellipse([(cx_mid + ox - r_pt, divider_y - r_pt), (cx_mid + ox + r_pt, divider_y + r_pt)], fill=TEAL_DOT)
-        body_top = divider_y + S(16)
+        body_top = divider_y + S(20)
     else:
-        body_top = S(118)
+        body_top = S(162)
 
     def _classify(line: str):
         stripped = line.strip()
@@ -1242,10 +1415,17 @@ def draw_certificate_canvas(data: CertificateRenderData):
         bs = S(body_size)
         fonts = {
             "quote": _certificate_font("Regular", bs),
-            "attribution": _certificate_font("Bold", max(S(13), bs - S(2))),
+            "attribution": _certificate_font("Bold", max(S(11), bs - S(4))),
             "title": _certificate_font("Bold", bs + S(9)),
             "name": _certificate_font("Bold", bs + S(2)),
             "closing": _certificate_font("Medium", bs + S(1)),
+        }
+        bold_fonts = {
+            "quote": _certificate_font("Bold", bs),
+            "attribution": _certificate_font("Bold", max(S(11), bs - S(4))),
+            "title": _certificate_font("Bold", bs + S(9)),
+            "name": _certificate_font("Bold", bs + S(2)),
+            "closing": _certificate_font("Bold", bs + S(1)),
         }
         fills = {
             "quote": INK_BODY,
@@ -1255,31 +1435,31 @@ def draw_certificate_canvas(data: CertificateRenderData):
             "closing": INK_DARK,
         }
         paddings = {
-            "quote": S(10),
-            "attribution": S(10),
-            "title": S(15),
-            "name": S(12),
-            "closing": S(13),
+            "quote": S(9),
+            "attribution": S(8),
+            "title": S(14),
+            "name": S(11),
+            "closing": S(12),
         }
         heights = {k: _line_height(draw, f, padding=paddings[k]) for k, f in fonts.items()}
-        space_h = max(S(7), int(heights["quote"] * 0.40))
+        space_h = max(S(6), int(heights["quote"] * 0.36))
 
         layout, total_h = [], 0
         for ln in raw_lines:
             kind = _classify(ln)
             if kind == "space":
                 total_h += space_h
-                layout.append(("space", None, None, None, space_h))
+                layout.append(("space", None, None, None, None, space_h))
                 continue
-            font, fill, line_h = fonts[kind], fills[kind], heights[kind]
+            font, bfont, fill, line_h = fonts[kind], bold_fonts[kind], fills[kind], heights[kind]
             width = BODY_MAX_WIDTH - (S(16) if kind == "quote" else S(4))
-            for piece in _wrap_line_to_width(draw, ln.strip(), font, width):
+            for runs in _wrap_rich_line_to_width(draw, ln.strip(), font, bfont, width):
                 total_h += line_h
-                layout.append(("line", piece, font, fill, line_h))
+                layout.append((kind, runs, font, bfont, fill, line_h))
         return layout, total_h
 
     available_h = BODY_BOTTOM_LIMIT - body_top
-    size = 20
+    size = 19
     layout, total_h = [], 10**9
     while size >= 13:
         layout, total_h = _layout_body(size)
@@ -1288,34 +1468,39 @@ def draw_certificate_canvas(data: CertificateRenderData):
         size -= 1
 
     while layout and layout[-1][0] == "space":
-        total_h -= layout[-1][4]
+        total_h -= layout[-1][5]
         layout.pop()
 
-    # Vertically center body text cleanly in the body band.
-    y = body_top + max(0, (available_h - total_h) // 2)
-    for kind, text_line, font, fill, step in layout:
+    # شیفت مجدد کل متن به سمت پایین
+    y = body_top + int(max(0, available_h - total_h) * 0.78)
+    for kind, runs, font, bfont, fill, step in layout:
         if kind == "space":
             y += step
             continue
         if y + step > BODY_BOTTOM_LIMIT + S(6):
             break
-        draw_centered_rtl_text(draw, CANVAS_W // 2, y, text_line, font, fill)
+        if kind == "attribution":
+            plain = " ".join(txt for txt, _ in runs)
+            _draw_left_rtl_text(draw, BODY_LEFT + S(16), y, plain, font, fill)
+        else:
+            # اگر بخواهید بخش Bold به رنگ فیروزه‌ای عنوان هم درآید، bold_fill=INK_TEAL بگذارید
+            draw_centered_rtl_rich_text(draw, CANVAS_W // 2, y, runs, font, bfont, fill, bold_fill=INK_DARK)
         y += step
 
-    # 4) Signer band — crisp signatures & stamps with zero text/frame overlap.
+    # 3) بخش امضاها
     active_signers = list(data.signers)[:3]
     if len(active_signers) == 1:
         anchors = [CANVAS_W // 2]
     elif len(active_signers) == 2:
-        anchors = [S(360), S(840)]
+        anchors = [S(325), S(875)]
     elif len(active_signers) == 3:
         anchors = [S(260), S(600), S(940)]
     else:
         anchors = []
 
-    sig_box_max_w = S(360) if len(active_signers) <= 2 else S(240)
-    sig_slot_h = S(112)
-    text_start_y = SIGNER_ZONE_TOP + sig_slot_h + S(8)
+    sig_box_max_w = S(320) if len(active_signers) <= 2 else S(240)
+    sig_slot_h = S(102)
+    text_start_y = SIGNER_ZONE_TOP + sig_slot_h + S(6)
 
     for idx, signer in enumerate(active_signers):
         if idx >= len(anchors):
@@ -1323,7 +1508,7 @@ def draw_certificate_canvas(data: CertificateRenderData):
         anchor = anchors[idx]
         title_lines = [t.strip() for t in (signer.title or "").split("\n") if t.strip()]
         name = (signer.name or "").strip()
-        name_h = _line_height(draw, font_sign_name, padding=S(6)) if name else 0
+        name_h = _line_height(draw, font_sign_name, padding=S(5)) if name else 0
         title_line_h = _line_height(draw, font_sign_title, padding=S(4))
 
         if signer.sign_url:
@@ -1352,12 +1537,60 @@ def draw_certificate_canvas(data: CertificateRenderData):
         for title_line in title_lines:
             draw_centered_rtl_text(draw, anchor, y_cursor, title_line, font_sign_title, INK_MUTED)
             y_cursor += title_line_h
+    # 4) QR Code استعلام اصالت گواهی
+    if data.verify_url:
+        qr_size = S(88)
+        qr_img = _make_certificate_qr(data.verify_url, qr_size)
+        font_qr_label = _certificate_font("Medium", S(10))
 
+        if len(active_signers) == 2:
+            # دقیقاً وسطِ بین دو امضاکننده
+            qr_cx = CANVAS_W // 2
+            qr_y = SIGNER_ZONE_TOP + S(28)
+        elif len(active_signers) == 1:
+            # پایین-چپ در تعادل با امضای مرکزی
+            qr_cx = S(215)
+            qr_y = SIGNER_ZONE_TOP + S(28)
+        else:
+            # برای حالت بدون امضا یا ۳ امضا: زیر تاریخ و شماره سریال در بالا-راست
+            qr_cx = CANVAS_W - META_RIGHT_INSET - (qr_img.width // 2)
+            qr_y = S(132)
+
+        img.paste(qr_img, (qr_cx - qr_img.width // 2, qr_y), qr_img)
+        draw_centered_rtl_text(
+            draw,
+            qr_cx,
+            qr_y + qr_img.height + S(6),
+            "استعلام اصالت گواهی",
+            font_qr_label,
+            INK_MUTED,
+        )
     img = img.convert("RGB").resize((OUT_W, OUT_H), Image.Resampling.LANCZOS)
     img_byte_arr = io.BytesIO()
     img.save(img_byte_arr, format="PNG", optimize=True)
     img_byte_arr.seek(0)
     return img_byte_arr
+
+def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
+    return _cached_certificate_plate(width, height).copy()
+
+
+def _draw_left_rtl_text(draw, left_x: int, y: int, text: str, font, fill):
+    if not text:
+        return
+    try:
+        draw.text((left_x, y), text, font=font, fill=fill, direction="rtl", language="fa", anchor="lt")
+    except Exception:
+        draw.text((left_x, y), text, font=font, fill=fill, anchor="lt")
+
+
+def _draw_right_rtl_text(draw, right_x: int, y: int, text: str, font, fill):
+    if not text:
+        return
+    bb = _rtl_bbox(draw, text, font)
+    text_w = bb[2] - bb[0]
+    _draw_left_rtl_text(draw, right_x - text_w, y, text, font, fill)
+
 
 # =====================================================================
 # سیستم پیشرفته Rate Limiting و بلاک موقت IP بر پایه ردیس پروژه
@@ -5648,3 +5881,71 @@ async def bale_webhook(request: Request):
 @app.post("/webhook/bale/{secret}", include_in_schema=False)
 async def bale_webhook_with_path_secret(secret: str, request: Request):
     return await _handle_bale_webhook(request, secret)
+
+@app.get("/certificates/verify/{serial_number}", tags=["Certificates"])
+def verify_certificate(
+    serial_number: str,
+    k: str = Query(..., min_length=8, max_length=32, description="کد اصالت برگرفته از شناسه کاربر"),
+    db: Session = Depends(database.get_db),
+):
+    """استعلام عمومی اصالت گواهی از طریق اسکن QR Code"""
+    normalized_serial = fa_to_en_digits(serial_number).strip()
+    if not normalized_serial.isdigit():
+        raise HTTPException(status_code=404, detail="گواهی معتبری با این مشخصات یافت نشد.")
+
+    serial_int = int(normalized_serial)
+    issuance = (
+        db.query(models.CertificateUser)
+        .filter(models.CertificateUser.serial_number == serial_int)
+        .first()
+    )
+    if not issuance:
+        raise HTTPException(status_code=404, detail="گواهی معتبری با این مشخصات یافت نشد.")
+
+    expected_code = _certificate_verify_code(issuance.user_id, issuance.serial_number)
+    if not secrets.compare_digest(k.strip().lower(), expected_code):
+        raise HTTPException(status_code=404, detail="گواهی معتبری با این مشخصات یافت نشد.")
+
+    if issuance.deleted_at is not None or issuance.is_active == 0:
+        return {
+            "valid": False,
+            "status": "revoked",
+            "message": "این گواهی‌نامه باطل شده است.",
+            "serial_number": str(issuance.serial_number),
+        }
+
+    cert = db.query(models.Certificate).filter(models.Certificate.id == issuance.certificate_id).first()
+    user = db.query(models.User).filter(models.User.id == issuance.user_id).first()
+    contest = (
+        db.query(models.Contest).filter(models.Contest.id == cert.contest_id).first()
+        if cert else None
+    )
+    if not cert or not user or not contest or user.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="گواهی معتبری با این مشخصات یافت نشد.")
+
+    sub = (
+        db.query(models.Subscription)
+        .filter(
+            models.Subscription.user_id == user.id,
+            models.Subscription.contest_id == contest.id,
+            models.Subscription.deleted_at.is_(None),
+        )
+        .first()
+    )
+    score = sub.score if (sub and sub.score is not None) else 0
+
+    nid = (user.national_id or "").strip()
+    masked_nid = f"{nid[:3]}***{nid[-4:]}" if len(nid) >= 7 else "****"
+
+    return {
+        "valid": True,
+        "status": "active",
+        "serial_number": str(issuance.serial_number),
+        "holder_name": f"{user.first_name or ''} {user.last_name or ''}".strip() or "شرکت‌کننده امتداد",
+        "national_id_masked": masked_nid,
+        "contest_title": contest.title,
+        "certificate_title": cert.title,
+        "rank": determine_rank(score),
+        "issued_at": _jalali_date_from_utc(issuance.created_at).strftime("%Y/%m/%d")
+        if issuance.created_at else "---",
+    }
