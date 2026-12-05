@@ -954,44 +954,193 @@ def _prepare_signature_for_light_bg(sig_img: Image.Image) -> Image.Image:
     return out
 
 
-def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
-    """Clean white Iranian-style certificate plate with a sharp black ornamental frame."""
+@lru_cache(maxsize=2)
+def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
+    """Prestigious Iranian turquoise-gold-ivory certificate plate with geometric Tazhib motifs."""
+    import math
+
     s = width / 1200.0
     def P(v: float) -> int:
         return int(round(v * s))
 
-    WHITE = (255, 255, 255, 255)
-    BLACK = (17, 24, 39, 255)       # #111827
-    CHARCOAL = (55, 65, 81, 255)    # #374151
-    SLATE = (107, 114, 128, 255)    # #6B7280
+    # پالت رنگی رسمی ایرانی: فیروزه‌ای عمیق، سرمه‌ای سلطنتی، طلایی آنتیک و زمینه کرم-عاجی گرم
+    TEAL_DEEP = (13, 68, 84, 255)        # #0D4454
+    TEAL_MID = (20, 92, 110, 255)        # #145C6E
+    NAVY_ACCENT = (17, 45, 72, 255)      # #112D48
+    GOLD_RICH = (192, 147, 48, 255)      # #C09330
+    GOLD_BRIGHT = (224, 186, 98, 255)    # #E0BA62
+    GOLD_DEEP = (146, 106, 26, 255)      # #926A1A
+    IVORY_CENTER = (255, 253, 246, 255)  # #FFFDF6
+    CREAM_EDGE = (238, 225, 198, 255)    # #EEE1C6
 
-    img = Image.new("RGBA", (width, height), WHITE)
+    # ۱) پس‌زمینه کرم-عاجی با هاله گرم به سمت حاشیه‌ها
+    grad = Image.radial_gradient("L").resize((width, height), Image.Resampling.BILINEAR)
+    grad = grad.point(lambda v: int(255 * ((v / 255.0) ** 1.35)))
+    img = Image.composite(
+        Image.new("RGBA", (width, height), CREAM_EDGE),
+        Image.new("RGBA", (width, height), IVORY_CENTER),
+        grad,
+    )
+
+    # ۲) لایه نقش‌مایه ظریف هندسی (گره‌چینی لوزی + شمسه مرکزی محو)
+    pattern = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    pdraw = ImageDraw.Draw(pattern)
+
+    step = P(46)
+    inner_x0, inner_y0 = P(60), P(60)
+    inner_x1, inner_y1 = width - P(60), height - P(60)
+    lattice_gold = (184, 142, 56, 20)
+    lattice_dot = (13, 68, 84, 16)
+
+    for gx in range(inner_x0 - step, inner_x1 + step, step):
+        for gy in range(inner_y0 - step, inner_y1 + step, step):
+            half = step // 2
+            pts = [
+                (gx, gy - half),
+                (gx + half, gy),
+                (gx, gy + half),
+                (gx - half, gy),
+            ]
+            pdraw.polygon(pts, outline=lattice_gold)
+            r_dot = max(1, P(1.6))
+            pdraw.ellipse([(gx - r_dot, gy - r_dot), (gx + r_dot, gy + r_dot)], fill=lattice_dot)
+
+    # شمسه ۱۶ پر ایرانی در مرکز پس‌زمینه
+    cx, cy = width // 2, int(height * 0.49)
+    shamseh_gold_fill = (196, 152, 54, 14)
+    shamseh_gold_line = (182, 138, 44, 34)
+    shamseh_teal_line = (13, 68, 84, 24)
+
+    for r_ring, col, w_ring in (
+        (P(255), shamseh_gold_line, max(1, P(1.2))),
+        (P(244), shamseh_teal_line, max(1, P(1.0))),
+        (P(198), shamseh_gold_line, max(1, P(1.0))),
+        (P(132), shamseh_teal_line, max(1, P(1.0))),
+    ):
+        pdraw.ellipse([(cx - r_ring, cy - r_ring), (cx + r_ring, cy + r_ring)], outline=col, width=w_ring)
+
+    def _star_polygon(n_points: int, r_outer: float, r_inner: float, phase: float = 0.0):
+        pts = []
+        for i in range(n_points * 2):
+            ang = phase + (math.pi * i / n_points)
+            rad = r_outer if i % 2 == 0 else r_inner
+            pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+        return pts
+
+    pdraw.polygon(_star_polygon(16, P(242), P(182), 0.0), fill=shamseh_gold_fill, outline=shamseh_gold_line)
+    pdraw.polygon(_star_polygon(16, P(212), P(150), math.pi / 16), outline=shamseh_teal_line)
+    pdraw.polygon(_star_polygon(8, P(162), P(96), 0.0), outline=shamseh_gold_line)
+    pdraw.polygon(_star_polygon(8, P(162), P(96), math.pi / 8), outline=shamseh_teal_line)
+
+    # گلبرگ‌های ریز پیرامون حلقه بیرونی شمسه
+    for i in range(32):
+        ang = 2 * math.pi * i / 32
+        px = cx + P(250) * math.cos(ang)
+        py = cy + P(250) * math.sin(ang)
+        pr = max(1, P(2.5))
+        pdraw.ellipse([(px - pr, py - pr), (px + pr, py + pr)], fill=shamseh_gold_line)
+
+    img = Image.alpha_composite(img, pattern)
     draw = ImageDraw.Draw(img)
 
-    # کادر سه‌لایه مشکی رسمی
-    draw.rectangle([(P(22), P(22)), (width - P(22), height - P(22))], outline=BLACK, width=max(2, P(4)))
-    draw.rectangle([(P(32), P(32)), (width - P(32), height - P(32))], outline=CHARCOAL, width=max(1, P(1.5)))
-    draw.rectangle([(P(38), P(38)), (width - P(38), height - P(38))], outline=SLATE, width=max(1, P(1)))
+    # ۳) قاب رنگی فیروزه‌ای-سرمه‌ای و طلایی دور گواهی
+    band_out = P(18)
+    band_in = P(44)
+    band_mid = (band_out + band_in) // 2
 
-    # تزئینات گوشه‌ها با رنگ مشکی
-    arm = P(34)
+    # خط طلایی بیرونی
+    draw.rectangle([(P(12), P(12)), (width - P(12), height - P(12))], outline=GOLD_RICH, width=max(2, P(2)))
 
-    def corner(cx: int, cy: int, dx: int, dy: int):
-        draw.line([(cx, cy + dy * arm), (cx, cy), (cx + dx * arm, cy)], fill=BLACK, width=max(2, P(2.5)))
-        dot_x, dot_y = cx + dx * P(9), cy + dy * P(9)
-        r = max(2, P(3.5))
-        draw.ellipse([(dot_x - r, dot_y - r), (dot_x + r, dot_y + r)], fill=BLACK, outline=CHARCOAL, width=max(1, P(1)))
+    # نوار عریض فیروزه‌ای تیره
+    draw.rectangle([(band_out, band_out), (width - band_out, band_in)], fill=TEAL_DEEP)
+    draw.rectangle([(band_out, height - band_in), (width - band_out, height - band_out)], fill=TEAL_DEEP)
+    draw.rectangle([(band_out, band_out), (band_in, height - band_out)], fill=TEAL_DEEP)
+    draw.rectangle([(width - band_in, band_out), (width - band_out, height - band_out)], fill=TEAL_DEEP)
 
-    inset = P(48)
-    corner(inset, inset, 1, 1)
-    corner(width - inset, inset, -1, 1)
-    corner(inset, height - inset, 1, -1)
-    corner(width - inset, height - inset, -1, -1)
+    # کادرهای طلایی لبه بیرونی و درونی نوار فیروزه‌ای
+    draw.rectangle([(band_out, band_out), (width - band_out, height - band_out)], outline=GOLD_BRIGHT, width=max(2, P(2.5)))
+    draw.rectangle([(band_in, band_in), (width - band_in, height - band_in)], outline=GOLD_BRIGHT, width=max(2, P(2.5)))
+
+    # زنجیره هندسی طلایی داخل نوار فیروزه‌ای
+    tile_step = P(26)
+    d_r = P(5.5)
+
+    def _draw_band_diamond(dx: int, dy: int):
+        draw.polygon(
+            [(dx, dy - d_r), (dx + d_r, dy), (dx, dy + d_r), (dx - d_r, dy)],
+            fill=NAVY_ACCENT,
+            outline=GOLD_BRIGHT,
+        )
+        r_c = max(1, P(1.8))
+        draw.ellipse([(dx - r_c, dy - r_c), (dx + r_c, dy + r_c)], fill=GOLD_BRIGHT)
+
+    for tx in range(band_in + tile_step // 2, width - band_in, tile_step):
+        _draw_band_diamond(tx, band_mid)
+        _draw_band_diamond(tx, height - band_mid)
+    for ty in range(band_in + tile_step // 2, height - band_in, tile_step):
+        _draw_band_diamond(band_mid, ty)
+        _draw_band_diamond(width - band_mid, ty)
+
+    # دو خط قاب ظریف داخلی (طلایی و فیروزه‌ای)
+    draw.rectangle([(P(50), P(50)), (width - P(50), height - P(50))], outline=GOLD_RICH, width=max(2, P(2)))
+    draw.rectangle([(P(56), P(56)), (width - P(56), height - P(56))], outline=TEAL_MID, width=max(1, P(1.2)))
+
+    # ۴) لچک‌های تزئینی چهارگوشه (فیروزه‌ای و طلایی)
+    def _draw_lachaak(cx0: int, cy0: int, sx: int, sy: int):
+        # مثلث پله‌دار اصلی گوشه
+        outer_poly = [
+            (cx0, cy0),
+            (cx0 + sx * P(58), cy0),
+            (cx0 + sx * P(46), cy0 + sy * P(12)),
+            (cx0 + sx * P(26), cy0 + sy * P(26)),
+            (cx0 + sx * P(12), cy0 + sy * P(46)),
+            (cx0, cy0 + sy * P(58)),
+        ]
+        draw.polygon(outer_poly, fill=TEAL_DEEP, outline=GOLD_RICH)
+
+        inner_poly = [
+            (cx0 + sx * P(5), cy0 + sy * P(5)),
+            (cx0 + sx * P(44), cy0 + sy * P(5)),
+            (cx0 + sx * P(22), cy0 + sy * P(22)),
+            (cx0 + sx * P(5), cy0 + sy * P(44)),
+        ]
+        draw.polygon(inner_poly, fill=NAVY_ACCENT, outline=GOLD_BRIGHT)
+
+        # ستاره طلایی گوشه
+        gx, gy = cx0 + sx * P(15), cy0 + sy * P(15)
+        sr = P(5.5)
+        draw.polygon(
+            [(gx, gy - sr), (gx + sr, gy), (gx, gy + sr), (gx - sr, gy)],
+            fill=GOLD_BRIGHT,
+            outline=GOLD_DEEP,
+        )
+        # امتداد ظریف طلایی کنار لچک
+        draw.line(
+            [(cx0 + sx * P(58), cy0 + sy * P(6)), (cx0 + sx * P(78), cy0 + sy * P(6))],
+            fill=GOLD_RICH,
+            width=max(1, P(1.5)),
+        )
+        draw.line(
+            [(cx0 + sx * P(6), cy0 + sy * P(58)), (cx0 + sx * P(6), cy0 + sy * P(78))],
+            fill=GOLD_RICH,
+            width=max(1, P(1.5)),
+        )
+
+    inset = P(56)
+    _draw_lachaak(inset, inset, 1, 1)
+    _draw_lachaak(width - inset, inset, -1, 1)
+    _draw_lachaak(inset, height - inset, 1, -1)
+    _draw_lachaak(width - inset, height - inset, -1, -1)
+
     return img
 
 
+def _create_certificate_plate(width: int = 1200, height: int = 800) -> Image.Image:
+    return _cached_certificate_plate(width, height).copy()
+
+
 def draw_certificate_canvas(data: CertificateRenderData):
-    """Render a white-background Iranian certificate PNG with Vazirmatn typography and metallic gold border."""
+    """Render an Iranian certificate PNG with Vazirmatn typography on the turquoise-gold parchment plate."""
     SCALE = 2
     OUT_W, OUT_H = 1200, 800
     CANVAS_W, CANVAS_H = OUT_W * SCALE, OUT_H * SCALE
@@ -1000,18 +1149,19 @@ def draw_certificate_canvas(data: CertificateRenderData):
         return int(round(v * SCALE))
 
     INK_DARK = "#111827"
-    INK_NAVY = "#1A2E44"
-    INK_BODY = "#1F2937"
-    INK_MUTED = "#4B5563"
-    GOLD_ACCENT = "#111827"
-    GOLD_LINE = (17, 24, 39, 180)
+    INK_TEAL = "#0D4454"
+    INK_BODY = "#1E293B"
+    INK_MUTED = "#334E5C"
+    GOLD_ACCENT = "#8A6214"
+    GOLD_LINE = (192, 147, 48, 220)
+    TEAL_DOT = (13, 68, 84, 210)
 
-    BODY_LEFT, BODY_RIGHT = S(105), S(1095)
+    BODY_LEFT, BODY_RIGHT = S(115), S(1085)
     BODY_MAX_WIDTH = BODY_RIGHT - BODY_LEFT
-    SIGNER_ZONE_TOP = S(552)
-    SIGNER_ZONE_BOTTOM = S(752)
-    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(16)
-    META_INSET = S(104)
+    SIGNER_ZONE_TOP = S(544)
+    SIGNER_ZONE_BOTTOM = S(734)
+    BODY_BOTTOM_LIMIT = SIGNER_ZONE_TOP - S(14)
+    META_INSET = S(132)
 
     custom = safe_load_image(data.background_url) if data.background_url else None
     is_custom_bg = custom is not None
@@ -1022,26 +1172,26 @@ def draw_certificate_canvas(data: CertificateRenderData):
 
     draw = ImageDraw.Draw(img)
 
-    font_meta = _certificate_font("Medium", S(15))
+    font_meta = _certificate_font("Medium", S(14))
     font_bismillah = _certificate_font("Bold", S(28))
     font_sign_name = _certificate_font("Bold", S(18))
     font_sign_title = _certificate_font("Medium", S(13))
 
-    # 1) Date + serial top-LEFT, clear of corner ornaments.
+    # 1) Date + serial top-LEFT, cleanly inward of the top-left corner Lachaak.
     persian_serial = to_persian_digits(str(data.serial_number))
     persian_date = to_persian_digits(data.issued_on.strftime("%Y/%m/%d"))
     txt_date = f"تاریخ: {persian_date}"
     txt_serial = f"شماره سریال: {persian_serial}"
-    safe_draw_text(draw, (META_INSET, S(54)), txt_date, font_meta, INK_MUTED, direction="rtl")
-    safe_draw_text(draw, (META_INSET, S(80)), txt_serial, font_meta, INK_MUTED, direction="rtl")
+    safe_draw_text(draw, (META_INSET, S(74)), txt_date, font_meta, INK_MUTED, direction="rtl")
+    safe_draw_text(draw, (META_INSET, S(98)), txt_serial, font_meta, INK_MUTED, direction="rtl")
 
-    # 2) Optional logo — top-RIGHT, inward of corner ornaments.
+    # 2) Optional logo — top-RIGHT, inward of the corner Lachaak.
     if data.logo_url:
         logo_img = safe_load_image(data.logo_url)
         if logo_img:
-            logo_size = S(72)
+            logo_size = S(70)
             logo_img = logo_img.resize((logo_size, logo_size), Image.Resampling.LANCZOS)
-            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(46)), logo_img)
+            img.paste(logo_img, (CANVAS_W - META_INSET - logo_size, S(68)), logo_img)
 
     # 3) Split template lines; extract بسمه تعالی as the top header.
     raw_lines = data.full_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -1054,18 +1204,25 @@ def draw_certificate_canvas(data: CertificateRenderData):
         raw_lines.pop(0)
 
     if bismillah_text:
-        bismillah_y = S(58)
-        draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, INK_NAVY)
+        bismillah_y = S(74)
+        draw_centered_rtl_text(draw, CANVAS_W // 2, bismillah_y, bismillah_text, font_bismillah, INK_TEAL)
         bb = _rtl_bbox(draw, bismillah_text, font_bismillah, xy=(0, bismillah_y))
         divider_y = bb[3] + S(12)
-        draw.line(
-            [(CANVAS_W // 2 - S(75), divider_y), (CANVAS_W // 2 + S(75), divider_y)],
+        cx_mid = CANVAS_W // 2
+        draw.line([(cx_mid - S(95), divider_y), (cx_mid - S(12), divider_y)], fill=GOLD_LINE, width=max(1, S(1.8)))
+        draw.line([(cx_mid + S(12), divider_y), (cx_mid + S(95), divider_y)], fill=GOLD_LINE, width=max(1, S(1.8)))
+        d = S(5.5)
+        draw.polygon(
+            [(cx_mid, divider_y - d), (cx_mid + d, divider_y), (cx_mid, divider_y + d), (cx_mid - d, divider_y)],
             fill=GOLD_LINE,
-            width=max(1, S(1.5)),
+            outline=TEAL_DOT,
         )
-        body_top = divider_y + S(18)
+        for ox in (-S(102), S(102)):
+            r_pt = S(2.5)
+            draw.ellipse([(cx_mid + ox - r_pt, divider_y - r_pt), (cx_mid + ox + r_pt, divider_y + r_pt)], fill=TEAL_DOT)
+        body_top = divider_y + S(16)
     else:
-        body_top = S(105)
+        body_top = S(118)
 
     def _classify(line: str):
         stripped = line.strip()
@@ -1093,19 +1250,19 @@ def draw_certificate_canvas(data: CertificateRenderData):
         fills = {
             "quote": INK_BODY,
             "attribution": GOLD_ACCENT,
-            "title": INK_NAVY,
+            "title": INK_TEAL,
             "name": INK_DARK,
             "closing": INK_DARK,
         }
         paddings = {
-            "quote": S(11),
+            "quote": S(10),
             "attribution": S(10),
-            "title": S(16),
+            "title": S(15),
             "name": S(12),
-            "closing": S(14),
+            "closing": S(13),
         }
         heights = {k: _line_height(draw, f, padding=paddings[k]) for k, f in fonts.items()}
-        space_h = max(S(8), int(heights["quote"] * 0.42))
+        space_h = max(S(7), int(heights["quote"] * 0.40))
 
         layout, total_h = [], 0
         for ln in raw_lines:
@@ -1122,7 +1279,7 @@ def draw_certificate_canvas(data: CertificateRenderData):
         return layout, total_h
 
     available_h = BODY_BOTTOM_LIMIT - body_top
-    size = 21
+    size = 20
     layout, total_h = [], 10**9
     while size >= 13:
         layout, total_h = _layout_body(size)
@@ -1145,7 +1302,7 @@ def draw_certificate_canvas(data: CertificateRenderData):
         draw_centered_rtl_text(draw, CANVAS_W // 2, y, text_line, font, fill)
         y += step
 
-    # 4) Signer band — crisp signatures (auto-darkened on white if faint) with zero text overlap.
+    # 4) Signer band — crisp signatures & stamps with zero text/frame overlap.
     active_signers = list(data.signers)[:3]
     if len(active_signers) == 1:
         anchors = [CANVAS_W // 2]
@@ -1181,7 +1338,6 @@ def draw_certificate_canvas(data: CertificateRenderData):
                     new_w = sig_box_max_w
                     new_h = max(S(28), int(round(new_w / aspect))) if aspect else sig_slot_h
                 sig_img = sig_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-                # Bottom-align inside the signature slot so multiple signatures share a clean baseline.
                 sig_y = SIGNER_ZONE_TOP + (sig_slot_h - new_h)
                 img.paste(sig_img, (anchor - new_w // 2, sig_y), sig_img if sig_img.mode == "RGBA" else None)
 
@@ -1191,7 +1347,7 @@ def draw_certificate_canvas(data: CertificateRenderData):
             title_lines.pop()
 
         if name:
-            draw_centered_rtl_text(draw, anchor, y_cursor, name, font_sign_name, INK_NAVY)
+            draw_centered_rtl_text(draw, anchor, y_cursor, name, font_sign_name, INK_TEAL)
             y_cursor += name_h
         for title_line in title_lines:
             draw_centered_rtl_text(draw, anchor, y_cursor, title_line, font_sign_title, INK_MUTED)
@@ -1202,7 +1358,6 @@ def draw_certificate_canvas(data: CertificateRenderData):
     img.save(img_byte_arr, format="PNG", optimize=True)
     img_byte_arr.seek(0)
     return img_byte_arr
-
 
 # =====================================================================
 # سیستم پیشرفته Rate Limiting و بلاک موقت IP بر پایه ردیس پروژه
