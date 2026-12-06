@@ -52,7 +52,7 @@ export default function VerifyCertificatePage() {
     <main className="min-h-screen bg-[#FAF7F0] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-2xl bg-white shadow-lg border border-[#E5D9BD] p-6 text-right">
         <h1 className="text-lg font-bold text-[#0D4454] text-center pb-4 border-b border-gray-100">
-          استعلام اصالت گواهی‌نامه امتداد امام
+          استعلام اصالت گواهی‌نامه
         </h1>
 
         {loading && (
@@ -70,7 +70,7 @@ export default function VerifyCertificatePage() {
           <div className="mt-5 rounded-xl bg-amber-50 border border-amber-200 p-4 text-center">
             <p className="font-bold text-amber-800">{data.message || 'این گواهی باطل شده است.'}</p>
             <p className="mt-2 text-xs text-gray-600">
-              شماره سریال: {toFaDigits(data.serial_number)}
+              شماره ثبت گواهی: {toFaDigits(data.serial_number)}
             </p>
           </div>
         )}
@@ -93,7 +93,7 @@ export default function VerifyCertificatePage() {
                 </dd>
               </div>
               <div className="py-2.5 flex justify-between gap-2">
-                <dt className="text-gray-500">دوره / مسابقه</dt>
+                <dt className="text-gray-500">دوره / آزمون</dt>
                 <dd className="font-medium text-gray-900">{data.contest_title}</dd>
               </div>
               <div className="py-2.5 flex justify-between gap-2">
@@ -105,7 +105,7 @@ export default function VerifyCertificatePage() {
                 <dd className="font-medium text-gray-800">{toFaDigits(data.issued_at || '---')}</dd>
               </div>
               <div className="py-2.5 flex justify-between gap-2">
-                <dt className="text-gray-500">شماره سریال</dt>
+                <dt className="text-gray-500">شماره ثبت گواهی</dt>
                 <dd className="font-medium text-gray-800">{toFaDigits(data.serial_number)}</dd>
               </div>
             </dl>

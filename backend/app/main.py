@@ -1204,33 +1204,47 @@ def _cached_certificate_plate(width: int = 1200, height: int = 800) -> Image.Ima
 
     return img
 
-def _wrap_rich_line_to_width(draw, line: str, normal_font, bold_font, max_width: int):
-    """Word-wrap one logical line with inline **bold** spans (safe across line breaks)."""
-    parts = line.split("**")
+_RICH_SPAN_RE = re.compile(r"(\*\*.*?\*\*|\^\^.*?\^\^)")
+
+
+def _wrap_rich_line_to_width(draw, line: str, normal_font, bold_font, small_font, max_width: int):
+    """Word-wrap one logical line supporting inline **big-bold** and ^^small^^ spans."""
+    style_fonts = {
+        "normal": normal_font,
+        "bold": bold_font,
+        "small": small_font,
+    }
     words = []
-    for idx, part in enumerate(parts):
-        is_bold = (idx % 2 == 1)
-        for w in part.split():
-            words.append((w, is_bold))
+    for part in _RICH_SPAN_RE.split(line):
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            style, inner = "bold", part[2:-2]
+        elif part.startswith("^^") and part.endswith("^^") and len(part) > 4:
+            style, inner = "small", part[2:-2]
+        else:
+            style, inner = "normal", part
+        for w in inner.split():
+            words.append((w, style))
+
     if not words:
-        return [[("", False)]]
+        return [[("", "normal")]]
 
     def _merge_runs(word_list):
         runs = []
-        for w, b in word_list:
-            if runs and runs[-1][1] == b:
-                runs[-1] = (runs[-1][0] + " " + w, b)
+        for w, st in word_list:
+            if runs and runs[-1][1] == st:
+                runs[-1] = (runs[-1][0] + " " + w, st)
             else:
-                runs.append((w, b))
+                runs.append((w, st))
         return runs
 
     space_w = _text_advance(draw, " ", normal_font)
 
     def _runs_width(runs):
         total = 0
-        for i, (txt, b) in enumerate(runs):
-            f = bold_font if b else normal_font
-            total += _text_advance(draw, txt, f)
+        for i, (txt, st) in enumerate(runs):
+            total += _text_advance(draw, txt, style_fonts[st])
             if i < len(runs) - 1:
                 total += space_w
         return total
@@ -1248,38 +1262,54 @@ def _wrap_rich_line_to_width(draw, line: str, normal_font, bold_font, max_width:
     return wrapped_lines
 
 
-def draw_centered_rtl_rich_text(draw, center_x: int, y: int, runs, normal_font, bold_font, fill, bold_fill=None):
-    """Draw a centered RTL line composed of [(text, is_bold), ...] runs."""
+def draw_centered_rtl_rich_text(
+    draw,
+    center_x: int,
+    y: int,
+    runs,
+    normal_font,
+    bold_font,
+    small_font,
+    fill,
+    bold_fill=None,
+):
+    """Draw a centered RTL line with baseline-aligned normal, big-bold, and small runs."""
     if not runs or (len(runs) == 1 and not runs[0][0]):
         return 0
-    if len(runs) == 1:
-        txt, is_bold = runs[0]
-        return draw_centered_rtl_text(
-            draw,
-            center_x,
-            y,
-            txt,
-            bold_font if is_bold else normal_font,
-            (bold_fill or fill) if is_bold else fill,
-        )
+
+    style_fonts = {
+        "normal": normal_font,
+        "bold": bold_font,
+        "small": small_font,
+    }
+    style_fills = {
+        "normal": fill,
+        "bold": bold_fill or fill,
+        "small": fill,
+    }
 
     space_w = _text_advance(draw, " ", normal_font)
     measured = []
     total_w = 0
-    for i, (txt, is_bold) in enumerate(runs):
-        f = bold_font if is_bold else normal_font
+    for i, (txt, st) in enumerate(runs):
+        f = style_fonts[st]
         w = _text_advance(draw, txt, f)
-        measured.append((txt, f, (bold_fill or fill) if is_bold else fill, w))
+        measured.append((txt, st, f, style_fills[st], w))
         total_w += w
         if i < len(runs) - 1:
             total_w += space_w
 
-    # در چیدمان راست‌به‌چپ، اولین تکه در سمت راست خط و تکه‌های بعدی به سمت چپ قرار می‌گیرند
+    normal_ascent, _ = normal_font.getmetrics()
+    small_ascent, _ = small_font.getmetrics()
+    baseline_y = y + normal_ascent
+
     cursor_x = center_x + (total_w // 2)
-    for i, (txt, f, col, w) in enumerate(measured):
+    for i, (txt, st, f, col, w) in enumerate(measured):
         cursor_x -= w
+        # متن خیلی کوچک کمی بالاتر از خط کرسی می‌نشیند تا از نظر بصری وسط سطر تراز باشد
+        run_y = baseline_y - int((normal_ascent - small_ascent) * 0.22) if st == "small" else baseline_y
         try:
-            draw.text((cursor_x, y), txt, font=f, fill=col, direction="rtl", language="fa", anchor="lt")
+            draw.text((cursor_x, run_y), txt, font=f, fill=col, direction="rtl", language="fa", anchor="ls")
         except Exception:
             draw.text((cursor_x, y), txt, font=f, fill=col, anchor="lt")
         if i < len(measured) - 1:
@@ -1362,7 +1392,7 @@ def draw_certificate_canvas(data: CertificateRenderData):
     persian_serial = to_persian_digits(str(data.serial_number))
     persian_date = to_persian_digits(data.issued_on.strftime("%Y/%m/%d"))
     txt_date = f"تاریخ: {persian_date}"
-    txt_serial = f"شماره سریال: {persian_serial}"
+    txt_serial = f"شماره ثبت گواهی: {persian_serial}"
     _draw_right_rtl_text(draw, meta_right_x, S(76), txt_date, font_meta, INK_MUTED)
     _draw_right_rtl_text(draw, meta_right_x, S(100), txt_serial, font_meta, INK_MUTED)
 
@@ -1409,23 +1439,40 @@ def draw_certificate_canvas(data: CertificateRenderData):
             return "attribution"
         if stripped.startswith("بدین") or stripped.startswith("بدين"):
             return "closing"
+        if stripped.startswith("امید است"):
+            return "wish"
         return "quote"
 
     def _layout_body(body_size: int):
         bs = S(body_size)
+        quote_sz = max(S(11), bs - S(2))         # جمله اول و دوم کمی کوچک‌تر برای جا شدن جمله جدید
+        name_sz = max(S(11), bs - S(3))          # سطر جناب آقای / سرکار خانم کوچک‌تر
+        wish_sz = max(S(11), bs - S(2))          # جمله پایانی «امید است...»
+        small_wish_sz = max(S(8), int(wish_sz * 0.56))  # (عجل الله تعالی فرجه) خیلی کوچک‌تر
+
         fonts = {
-            "quote": _certificate_font("Regular", bs),
-            "attribution": _certificate_font("Bold", max(S(11), bs - S(4))),
-            "title": _certificate_font("Bold", bs + S(9)),
-            "name": _certificate_font("Bold", bs + S(2)),
-            "closing": _certificate_font("Medium", bs + S(1)),
+            "quote": _certificate_font("Regular", quote_sz),
+            "attribution": _certificate_font("Bold", max(S(10), bs - S(5))),
+            "title": _certificate_font("Bold", bs + S(8)),
+            "name": _certificate_font("Bold", name_sz),
+            "closing": _certificate_font("Medium", bs),
+            "wish": _certificate_font("Medium", wish_sz),
         }
         bold_fonts = {
-            "quote": _certificate_font("Bold", bs),
-            "attribution": _certificate_font("Bold", max(S(11), bs - S(4))),
-            "title": _certificate_font("Bold", bs + S(9)),
-            "name": _certificate_font("Bold", bs + S(2)),
-            "closing": _certificate_font("Bold", bs + S(1)),
+            "quote": _certificate_font("Bold", quote_sz),
+            "attribution": _certificate_font("Bold", max(S(10), bs - S(5))),
+            "title": _certificate_font("Bold", bs + S(8)),
+            "name": _certificate_font("Bold", name_sz),
+            "closing": _certificate_font("Bold", bs + S(7)),  # حدود ۷ واحد بزرگ‌تر از متن (برای درشت‌تر شدن می‌توانید S(8) یا S(9) بگذارید)
+            "wish": _certificate_font("Bold", wish_sz),
+        }
+        small_fonts = {
+            "quote": _certificate_font("Regular", max(S(8), int(quote_sz * 0.62))),
+            "attribution": _certificate_font("Regular", max(S(8), int(bs * 0.58))),
+            "title": _certificate_font("Regular", max(S(10), int(bs * 0.72))),
+            "name": _certificate_font("Medium", max(S(9), int(name_sz * 0.78))),
+            "closing": _certificate_font("Regular", max(S(8), int(bs * 0.62))),
+            "wish": _certificate_font("Regular", small_wish_sz),
         }
         fills = {
             "quote": INK_BODY,
@@ -1433,29 +1480,35 @@ def draw_certificate_canvas(data: CertificateRenderData):
             "title": INK_TEAL,
             "name": INK_DARK,
             "closing": INK_DARK,
+            "wish": INK_TEAL,
         }
         paddings = {
-            "quote": S(9),
-            "attribution": S(8),
-            "title": S(14),
-            "name": S(11),
+            "quote": S(8),
+            "attribution": S(7),
+            "title": S(13),
+            "name": S(10),
             "closing": S(12),
+            "wish": S(9),
         }
-        heights = {k: _line_height(draw, f, padding=paddings[k]) for k, f in fonts.items()}
-        space_h = max(S(6), int(heights["quote"] * 0.36))
+        heights = {
+            k: _line_height(draw, bold_fonts[k] if k == "closing" else f, padding=paddings[k])
+            for k, f in fonts.items()
+        }
+        space_h = max(S(5), int(heights["quote"] * 0.32))
 
         layout, total_h = [], 0
         for ln in raw_lines:
             kind = _classify(ln)
             if kind == "space":
                 total_h += space_h
-                layout.append(("space", None, None, None, None, space_h))
+                layout.append(("space", None, None, None, None, None, space_h))
                 continue
-            font, bfont, fill, line_h = fonts[kind], bold_fonts[kind], fills[kind], heights[kind]
+            font, bfont, sfont = fonts[kind], bold_fonts[kind], small_fonts[kind]
+            fill, line_h = fills[kind], heights[kind]
             width = BODY_MAX_WIDTH - (S(16) if kind == "quote" else S(4))
-            for runs in _wrap_rich_line_to_width(draw, ln.strip(), font, bfont, width):
+            for runs in _wrap_rich_line_to_width(draw, ln.strip(), font, bfont, sfont, width):
                 total_h += line_h
-                layout.append((kind, runs, font, bfont, fill, line_h))
+                layout.append((kind, runs, font, bfont, sfont, fill, line_h))
         return layout, total_h
 
     available_h = BODY_BOTTOM_LIMIT - body_top
@@ -1468,12 +1521,11 @@ def draw_certificate_canvas(data: CertificateRenderData):
         size -= 1
 
     while layout and layout[-1][0] == "space":
-        total_h -= layout[-1][5]
+        total_h -= layout[-1][6]
         layout.pop()
 
-    # شیفت مجدد کل متن به سمت پایین
-    y = body_top + int(max(0, available_h - total_h) * 0.78)
-    for kind, runs, font, bfont, fill, step in layout:
+    y = body_top + int(max(0, available_h - total_h) * 0.65)
+    for kind, runs, font, bfont, sfont, fill, step in layout:
         if kind == "space":
             y += step
             continue
@@ -1483,8 +1535,10 @@ def draw_certificate_canvas(data: CertificateRenderData):
             plain = " ".join(txt for txt, _ in runs)
             _draw_left_rtl_text(draw, BODY_LEFT + S(16), y, plain, font, fill)
         else:
-            # اگر بخواهید بخش Bold به رنگ فیروزه‌ای عنوان هم درآید، bold_fill=INK_TEAL بگذارید
-            draw_centered_rtl_rich_text(draw, CANVAS_W // 2, y, runs, font, bfont, fill, bold_fill=INK_DARK)
+            # اگر بخواهید رتبه «عالی» هم به رنگ فیروزه‌ای عنوان درآید، bold_fill=INK_TEAL بگذارید
+            draw_centered_rtl_rich_text(
+                draw, CANVAS_W // 2, y, runs, font, bfont, sfont, fill, bold_fill=INK_DARK
+            )
         y += step
 
     # 3) بخش امضاها
